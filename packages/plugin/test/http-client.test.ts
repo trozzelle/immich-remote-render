@@ -4,7 +4,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { Writable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isMediaExecutionError, isRendererUnavailableError } from '@immich-remote-render/protocol';
 import { RendererHttpClient } from '../src/http-client.js';
@@ -356,5 +356,127 @@ describe('RendererHttpClient hardening', () => {
 
     expect(isRendererUnavailableError(streamTransportErr)).toBe(true);
     expect(isMediaExecutionError(streamTransportErr)).toBe(false);
+  });
+
+  it('safely tears down owned download and upload streams when cancellation races delayed open/read errors', async () => {
+    const dir = await makeTmpDir();
+    const inputPath = path.join(dir, 'in.mp4');
+    await fs.writeFile(inputPath, Buffer.from('input-video'));
+
+    const baseUrl = await startServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(Buffer.from('output-payload'));
+      });
+    });
+
+    const client = new RendererHttpClient({
+      videoTimeoutMs: 5000,
+      requestTimeoutMs: 5000,
+      pathMappings: [],
+      writeDirect: false,
+    });
+
+    // 1. Download aborted while fs.mkdir is pending: createWriteStream must not even be opened.
+    const ac1 = new AbortController();
+    const realMkdir = fs.mkdir.bind(fs);
+    const mkdirSpy = vi.spyOn(fs, 'mkdir').mockImplementation(async (...args) => {
+      await new Promise((r) => setTimeout(r, 25));
+      return realMkdir(...args);
+    });
+    const cwsSpy1 = vi.spyOn(fsSync, 'createWriteStream');
+    try {
+      setTimeout(() => ac1.abort(), 5);
+      const err1 = await client
+        .transcode(
+          baseUrl,
+          inputPath,
+          path.join(dir, 'aborted-mkdir', 'out.mp4'),
+          { inputOptions: [], outputOptions: [], twoPass: false, progress: { frameCount: 0, percentInterval: 10 } },
+          ac1.signal,
+        )
+        .catch((e: unknown) => e);
+      expect(isRendererUnavailableError(err1)).toBe(true);
+      expect(isMediaExecutionError(err1)).toBe(false);
+      expect(cwsSpy1).not.toHaveBeenCalled();
+    } finally {
+      mkdirSpy.mockRestore();
+      cwsSpy1.mockRestore();
+    }
+
+    // 2. Download aborted right as createWriteStream is constructed (preflight rejection):
+    //    delayed open error on destroy must not become an unhandled 'error', and rm must wait for close.
+    const ac2 = new AbortController();
+    const events: string[] = [];
+    const realRm = fs.rm.bind(fs);
+    const rmSpy = vi.spyOn(fs, 'rm').mockImplementation(async (...args) => {
+      events.push('rm');
+      return realRm(...args);
+    });
+    const cwsSpy2 = vi.spyOn(fsSync, 'createWriteStream').mockImplementation(() => {
+      ac2.abort();
+      const fakeWs = new Writable({
+        write(_chunk, _enc, cb) {
+          cb();
+        },
+        destroy(_err, cb) {
+          events.push('destroy-start');
+          setTimeout(() => {
+            events.push('destroy-cb');
+            cb(Object.assign(new Error('delayed open ENOENT'), { code: 'ENOENT' }));
+          }, 15);
+        },
+      });
+      fakeWs.once('close', () => events.push('close'));
+      return fakeWs as unknown as fsSync.WriteStream;
+    });
+    try {
+      const err2 = await client
+        .transcode(
+          baseUrl,
+          inputPath,
+          path.join(dir, 'preflight-abort.mp4'),
+          { inputOptions: [], outputOptions: [], twoPass: false, progress: { frameCount: 0, percentInterval: 10 } },
+          ac2.signal,
+        )
+        .catch((e: unknown) => e);
+      expect(isRendererUnavailableError(err2)).toBe(true);
+      expect(isMediaExecutionError(err2)).toBe(false);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(events.indexOf('close')).toBeGreaterThan(-1);
+      expect(events.indexOf('rm')).toBeGreaterThan(events.indexOf('close'));
+    } finally {
+      cwsSpy2.mockRestore();
+      rmSpy.mockRestore();
+    }
+
+    // 3. Upload aborted while input ReadStream is in-flight, followed by delayed async EIO on destroy:
+    //    must not emit an unhandled 'error' event and must preserve abort/transport error classification.
+    const ac3 = new AbortController();
+    let readDestroySettled = false;
+    const crsSpy = vi.spyOn(fsSync, 'createReadStream').mockImplementation(() => {
+      return new Readable({
+        read() {
+          // Stall to let abort race the active upload
+        },
+        destroy(_err, cb) {
+          setTimeout(() => {
+            readDestroySettled = true;
+            cb(Object.assign(new Error('delayed read EIO'), { code: 'EIO' }));
+          }, 15);
+        },
+      }) as unknown as fsSync.ReadStream;
+    });
+    try {
+      setTimeout(() => ac3.abort(), 10);
+      const err3 = await client.getVideoFrame(baseUrl, inputPath, {}, ac3.signal).catch((e: unknown) => e);
+      expect(isRendererUnavailableError(err3)).toBe(true);
+      expect(isMediaExecutionError(err3)).toBe(false);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(readDestroySettled).toBe(true);
+    } finally {
+      crsSpy.mockRestore();
+    }
   });
 });

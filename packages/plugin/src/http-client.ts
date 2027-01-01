@@ -196,6 +196,59 @@ async function parseHttpError(res: http.IncomingMessage, urlPath: string): Promi
   return new RendererUnavailableError(msg, { immediateBreaker: false });
 }
 
+const noop = () => {};
+
+function drainResponseSafely(res: http.IncomingMessage): void {
+  res.on('error', noop);
+  if (res.closed) {
+    res.removeListener('error', noop);
+  } else {
+    res.once('close', () => {
+      queueMicrotask(() => res.removeListener('error', noop));
+    });
+  }
+  res.resume();
+}
+
+function assertResponseAndSignalReady(res: http.IncomingMessage, signal: AbortSignal): void {
+  if (signal.aborted) {
+    drainResponseSafely(res);
+    throw signal.reason ?? Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+  }
+  if (res.errored) {
+    throw res.errored;
+  }
+  if (res.destroyed && !res.complete && !res.readableEnded) {
+    throw new RendererUnavailableError('Renderer response closed prematurely', { immediateBreaker: false });
+  }
+}
+
+async function closeOwnedStream(stream: fsSync.WriteStream): Promise<void> {
+  stream.on('error', noop);
+  if (stream.closed) {
+    stream.removeListener('error', noop);
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      stream.removeListener('close', finish);
+      queueMicrotask(() => stream.removeListener('error', noop));
+      resolve();
+    };
+    stream.once('close', finish);
+    if (!stream.destroyed) {
+      stream.destroy();
+    }
+    if (stream.closed) {
+      finish();
+    }
+  });
+}
+
 function wrapLocalOutputError(err: unknown, targetLabel: string): MediaExecutionError {
   if (isMediaExecutionError(err)) {
     return err;
@@ -215,18 +268,9 @@ async function pipeResponseToWritable(
   signal: AbortSignal,
   targetLabel: string,
 ): Promise<void> {
-  if (signal.aborted) {
-    res.resume();
-    throw signal.reason ?? Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
-  }
-  if (res.errored) {
-    throw res.errored;
-  }
-  if (res.destroyed && !res.complete && !res.readableEnded) {
-    throw new RendererUnavailableError('Renderer response closed prematurely', { immediateBreaker: false });
-  }
+  assertResponseAndSignalReady(res, signal);
   if (dest.errored || dest.destroyed || dest.writableEnded) {
-    res.resume();
+    drainResponseSafely(res);
     throw wrapLocalOutputError(
       dest.errored ?? new Error('Destination stream is closed or not writable'),
       targetLabel,
@@ -294,29 +338,51 @@ async function writeResponseAtomically(
   outputPath: string,
   signal: AbortSignal,
 ): Promise<void> {
+  assertResponseAndSignalReady(res, signal);
+
   const dir = path.dirname(outputPath);
   const base = path.basename(outputPath);
   const tmpPath = path.join(dir, `${base}.irr.${crypto.randomBytes(6).toString('hex')}.tmp`);
   try {
     await fs.mkdir(dir, { recursive: true });
   } catch (err) {
-    res.resume();
+    drainResponseSafely(res);
     throw wrapLocalOutputError(err, outputPath);
   }
+
+  // Re-check cancellation and response health after awaiting fs.mkdir()
+  // so we never open a temporary output stream for an already-aborted/dropped response.
+  assertResponseAndSignalReady(res, signal);
+
   let ws: fsSync.WriteStream;
   try {
     ws = fsSync.createWriteStream(tmpPath);
   } catch (err) {
-    res.resume();
+    drainResponseSafely(res);
     throw wrapLocalOutputError(err, outputPath);
   }
+
+  // Retain an error handler on the owned WriteStream through destruction and closure
+  // so delayed async open/close errors can never crash the worker process.
+  ws.on('error', noop);
   try {
     await pipeResponseToWritable(res, ws, signal, outputPath);
   } catch (err) {
+    await closeOwnedStream(ws);
     await fs.rm(tmpPath, { force: true }).catch(() => {});
     throw err;
+  } finally {
+    if (ws.closed) {
+      ws.removeListener('error', noop);
+    } else {
+      ws.once('close', () => {
+        queueMicrotask(() => ws.removeListener('error', noop));
+      });
+    }
   }
+
   if (signal.aborted) {
+    await closeOwnedStream(ws);
     await fs.rm(tmpPath, { force: true }).catch(() => {});
     throw signal.reason ?? Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
   }
@@ -333,6 +399,21 @@ async function pipeReadableIntoRequest(
   req: http.ClientRequest,
   signal: AbortSignal,
 ): Promise<void> {
+  // Retain a fallback error handler on the owned readable stream until it closes,
+  // so delayed async open/read failures during destruction after abort/req-close
+  // cannot become unhandled 'error' events.
+  readable.on('error', noop);
+  const detachNoopOnClose = () => {
+    const withState = readable as { closed?: boolean };
+    if (withState.closed) {
+      readable.removeListener('error', noop);
+    } else {
+      readable.once('close', () => {
+        queueMicrotask(() => readable.removeListener('error', noop));
+      });
+    }
+  };
+
   await new Promise<void>((resolve, reject) => {
     let settled = false;
 
@@ -350,6 +431,7 @@ async function pipeReadableIntoRequest(
       if (settled) return;
       settled = true;
       cleanup();
+      detachNoopOnClose();
       if ('destroy' in readable && typeof readable.destroy === 'function') {
         readable.destroy();
       }
@@ -380,6 +462,7 @@ async function pipeReadableIntoRequest(
       if (settled) return;
       settled = true;
       cleanup();
+      detachNoopOnClose();
       resolve();
     };
 
@@ -498,6 +581,16 @@ export class RendererHttpClient {
         },
         (res) => {
           responseReceived = true;
+          // Retain a fallback error listener on res until close so a socket drop during
+          // async preflight (e.g. fs.mkdir) or post-rejection draining never crashes Node.
+          res.on('error', noop);
+          if (res.closed) {
+            res.removeListener('error', noop);
+          } else {
+            res.once('close', () => {
+              queueMicrotask(() => res.removeListener('error', noop));
+            });
+          }
           void (async () => {
             try {
               if ((res.statusCode ?? 500) >= 300) {
@@ -663,6 +756,9 @@ export class RendererHttpClient {
         signal: options.signal,
         headers,
         sendBody: async (req, combinedSignal) => {
+          if (combinedSignal.aborted) {
+            throw Object.assign(new Error('Upload aborted'), { name: 'AbortError' });
+          }
           const rs = fsSync.createReadStream(filePath);
           await pipeReadableIntoRequest(rs, req, combinedSignal);
         },
@@ -1175,8 +1271,14 @@ export class RendererHttpClient {
       sendBody: async (req, combinedSignal) => {
         await writeChunkToReq(req, optionsPart);
         await writeChunkToReq(req, sourceHeader);
+        if (combinedSignal.aborted) {
+          throw Object.assign(new Error('Upload aborted'), { name: 'AbortError' });
+        }
         await pipeReadableIntoRequest(fsSync.createReadStream(sourcePath), req, combinedSignal);
         await writeChunkToReq(req, targetHeader);
+        if (combinedSignal.aborted) {
+          throw Object.assign(new Error('Upload aborted'), { name: 'AbortError' });
+        }
         await pipeReadableIntoRequest(fsSync.createReadStream(targetPath), req, combinedSignal);
         await writeChunkToReq(req, closingBoundary);
       },

@@ -1,0 +1,61 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  encodeWireValue,
+  ExtractBinaryTagOptionsSchema,
+  ReadTagsOptionsSchema,
+} from '@immich-remote-render/protocol';
+import {
+  createRequestAbortController,
+  resolveSingleInput,
+  runMediaOp,
+  runWithSemaphore,
+  sendBinaryBuffer,
+  sendJson,
+  type RouteContext,
+} from './common.js';
+
+export async function handleMetadataReadTags(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: RouteContext,
+): Promise<void> {
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, ctx.config.requestTimeoutMs);
+  let cleanupInput: (() => Promise<void>) | undefined;
+
+  try {
+    const input = await resolveSingleInput(req, ctx, ReadTagsOptionsSchema, { optionalOptions: true });
+    cleanupInput = input.cleanup;
+
+    const tags = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
+      runMediaOp(signal, () => ctx.executor.readTags(input.inputPath)),
+    );
+
+    sendJson(res, 200, encodeWireValue(tags));
+  } finally {
+    cleanupTimer();
+    await cleanupInput?.().catch(() => {});
+  }
+}
+
+export async function handleMetadataExtractBinaryTag(
+  req: IncomingMessage,
+  res: ServerResponse,
+  ctx: RouteContext,
+): Promise<void> {
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, ctx.config.requestTimeoutMs);
+  let cleanupInput: (() => Promise<void>) | undefined;
+
+  try {
+    const input = await resolveSingleInput(req, ctx, ExtractBinaryTagOptionsSchema);
+    cleanupInput = input.cleanup;
+
+    const binary = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
+      runMediaOp(signal, () => ctx.executor.extractBinaryTag(input.inputPath, input.options.tagName)),
+    );
+
+    sendBinaryBuffer(res, ctx, binary);
+  } finally {
+    cleanupTimer();
+    await cleanupInput?.().catch(() => {});
+  }
+}

@@ -1,0 +1,441 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { encodeOptionsHeader, PROTOCOL_VERSION } from '@immich-remote-render/protocol';
+import { loadRendererConfig } from '../src/config.js';
+import type { MediaExecutor } from '../src/executor.js';
+import { createImmichRuntimeExecutor } from '../src/immich-adapter.js';
+import { StructuredLogger } from '../src/logger.js';
+import { createRendererServer } from '../src/server.js';
+import { TempFileManager } from '../src/temp-files.js';
+
+class FakeExifDateTime {
+  constructor(
+    public year: number,
+    public month: number,
+    public day: number,
+    public hour: number,
+    public minute: number,
+    public second: number,
+  ) {}
+}
+
+function makeMockExecutor(overrides: Partial<MediaExecutor> = {}): MediaExecutor {
+  return {
+    immichVersion: '4.0.1',
+    getVideoInterfaces: vi.fn().mockResolvedValue({ dri: ['/dev/dri/renderD128'], mali: false }),
+    transcode: vi.fn().mockImplementation(async (_in, out) => {
+      await fs.writeFile(out, Buffer.from('encoded-video-bytes'));
+    }),
+    getVideoFrame: vi.fn().mockResolvedValue(Buffer.from('frame-jpeg')),
+    probe: vi.fn().mockResolvedValue({ format: { formatName: 'mp4' }, videoStreams: [], audioStreams: [] }),
+    probePackets: vi.fn().mockResolvedValue({ keyframePts: [0] }),
+    decodeImage: vi.fn().mockResolvedValue({ close: vi.fn(), [Symbol.dispose]: vi.fn() }),
+    generateThumbnail: vi.fn().mockImplementation(async (_bmp, _opts, out) => {
+      await fs.writeFile(out, Buffer.from('thumb-webp'));
+    }),
+    generateThumbhash: vi.fn().mockResolvedValue(Buffer.from([1, 2, 3, 4])),
+    getImageMetadata: vi.fn().mockResolvedValue({ width: 1920, height: 1080 }),
+    getEmbeddedImages: vi.fn().mockResolvedValue([]),
+    writeExif: vi.fn().mockImplementation(async (_tags, out) => {
+      const existing = await fs.readFile(out);
+      await fs.writeFile(out, Buffer.concat([existing, Buffer.from('-exif')]));
+      return true;
+    }),
+    copyTagGroup: vi.fn().mockImplementation(async (_group, _src, target) => {
+      const existing = await fs.readFile(target);
+      await fs.writeFile(target, Buffer.concat([existing, Buffer.from('-copied')]));
+      return true;
+    }),
+    readTags: vi.fn().mockResolvedValue({
+      Make: 'TestCam',
+      DateTimeOriginal: new FakeExifDateTime(2026, 5, 1, 12, 0, 0),
+    }),
+    extractBinaryTag: vi.fn().mockResolvedValue(Buffer.from('bin-tag')),
+    teardown: vi.fn().mockResolvedValue(undefined),
+    ...overrides,
+  };
+}
+
+describe('renderer HTTP server', () => {
+  const closers: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    while (closers.length) await closers.pop()!();
+  });
+
+  it('enforces Bearer auth on /v1/* and /metrics, serves /health & /capabilities, and handles image sessions', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'irr-srv-'));
+    const executor = makeMockExecutor();
+    const cfg = loadRendererConfig({
+      RENDERER_HOST: '127.0.0.1',
+      RENDERER_PORT: '0',
+      RENDERER_API_KEY: 'test-secret',
+      RENDERER_TMP_DIR: tmpDir,
+    });
+    const srv = await createRendererServer({ config: cfg, executor });
+    await srv.start();
+    closers.push(async () => {
+      await srv.stop();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    });
+
+    const base = srv.baseUrl();
+    const health = await fetch(`${base}/health`);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ status: 'ok', protocolVersion: PROTOCOL_VERSION });
+
+    const caps = await fetch(`${base}/capabilities`);
+    expect(caps.status).toBe(200);
+    expect(await caps.json()).toMatchObject({
+      immichVersion: '4.0.1',
+      videoInterfaces: { dri: ['/dev/dri/renderD128'], mali: false },
+    });
+
+    const unauth = await fetch(`${base}/v1/image/metadata`, { method: 'POST', body: Buffer.from('abc') });
+    expect(unauth.status).toBe(401);
+
+    const unauthMetrics = await fetch(`${base}/metrics`);
+    expect(unauthMetrics.status).toBe(401);
+
+    const open = await fetch(`${base}/v1/image/sessions`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-secret',
+        'Content-Type': 'application/octet-stream',
+        'X-IRR-Filename': 'photo.jpg',
+        'X-IRR-Options': encodeOptionsHeader({}),
+      },
+      body: Buffer.from('fake-jpeg'),
+    });
+    expect(open.status).toBe(201);
+    const { sessionId } = (await open.json()) as { sessionId: string };
+
+    const thumb = await fetch(`${base}/v1/image/sessions/${sessionId}/thumbnail`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test-secret', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ options: { size: 250, format: 'webp' } }),
+    });
+    expect(thumb.status).toBe(200);
+    expect(Buffer.from(await thumb.arrayBuffer()).toString()).toBe('thumb-webp');
+
+    const hash = await fetch(`${base}/v1/image/sessions/${sessionId}/thumbhash`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test-secret', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(hash.status).toBe(200);
+    expect(Buffer.from(await hash.arrayBuffer())).toEqual(Buffer.from([1, 2, 3, 4]));
+
+    const del = await fetch(`${base}/v1/image/sessions/${sessionId}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer test-secret' },
+    });
+    expect(del.status).toBe(204);
+
+    // DELETE is idempotent; subsequent thumbnail call reports 404
+    const delAgain = await fetch(`${base}/v1/image/sessions/${sessionId}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer test-secret' },
+    });
+    expect(delAgain.status).toBe(204);
+
+    const gone = await fetch(`${base}/v1/image/sessions/${sessionId}/thumbnail`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test-secret', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ options: { size: 250 } }),
+    });
+    expect(gone.status).toBe(404);
+
+    const metrics = await fetch(`${base}/metrics`, {
+      headers: { Authorization: 'Bearer test-secret' },
+    });
+    expect(metrics.status).toBe(200);
+    expect(await metrics.json()).toMatchObject({ requestsTotal: expect.any(Number) });
+  });
+
+  it('supports shared-mount path mode, direct atomic writes, 409 fallback, multipart copy-tag-group, 413, 422, and 503', async () => {
+    const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'irr-srv-modes-'));
+    const readRoot = path.join(rootTmp, 'read');
+    const writeRoot = path.join(rootTmp, 'write');
+    const scratchDir = path.join(rootTmp, 'tmp');
+    await fs.mkdir(readRoot, { recursive: true });
+    await fs.mkdir(writeRoot, { recursive: true });
+    await fs.writeFile(path.join(readRoot, 'video.mp4'), 'video-bytes');
+    await fs.writeFile(path.join(readRoot, 'photo.jpg'), 'photo-bytes');
+
+    const executor = makeMockExecutor({
+      probe: vi.fn().mockRejectedValue(new Error('corrupt stream Bearer secret-leak')),
+    });
+
+    const cfg = loadRendererConfig({
+      RENDERER_HOST: '127.0.0.1',
+      RENDERER_PORT: '0',
+      RENDERER_API_KEY: 'test-secret',
+      RENDERER_TMP_DIR: scratchDir,
+      RENDERER_ALLOWED_ROOTS: readRoot,
+      RENDERER_ALLOWED_WRITE_ROOTS: writeRoot,
+      RENDERER_MAX_UPLOAD_BYTES: '64',
+      RENDERER_MAX_VIDEO_CONCURRENCY: '1',
+      RENDERER_MAX_QUEUED_JOBS: '0',
+    });
+
+    // Override transcode to wait when signaled so we can test 503 BUSY
+    let releaseTranscode: (() => void) | undefined;
+    (executor.transcode as ReturnType<typeof vi.fn>).mockImplementationOnce(async (_in, out) => {
+      await new Promise<void>((resolve) => {
+        releaseTranscode = resolve;
+      });
+      await fs.writeFile(out, Buffer.from('encoded-video-bytes'));
+    });
+
+    const srv = await createRendererServer({ config: cfg, executor });
+    await srv.start();
+    closers.push(async () => {
+      releaseTranscode?.();
+      await srv.stop();
+      await fs.rm(rootTmp, { recursive: true, force: true });
+    });
+
+    const base = srv.baseUrl();
+    const authHeaders = { Authorization: 'Bearer test-secret' };
+
+    // 1. 503 BUSY when video semaphore saturated
+    const directOut = path.join(writeRoot, 'encoded/out.mp4');
+    const pSlow = fetch(`${base}/v1/video/transcode`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'video.mp4'),
+        remoteOutputPath: directOut,
+        options: { inputOptions: [], outputOptions: [] },
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const busyRes = await fetch(`${base}/v1/video/transcode`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'video.mp4'),
+        options: { inputOptions: [], outputOptions: [] },
+      }),
+    });
+    expect(busyRes.status).toBe(503);
+    expect(busyRes.headers.get('retry-after')).toBe('1');
+    releaseTranscode?.();
+
+    const slowRes = await pSlow;
+    expect(slowRes.status).toBe(200);
+    expect(await slowRes.json()).toMatchObject({ writtenDirect: true, bytes: 19 });
+    expect(await fs.readFile(directOut, 'utf8')).toBe('encoded-video-bytes');
+
+    // 2. 409 PATH_NOT_ACCESSIBLE on missing file inside allowed root
+    const missingRes = await fetch(`${base}/v1/video/probe`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ remotePath: path.join(readRoot, 'missing.mp4'), options: {} }),
+    });
+    expect(missingRes.status).toBe(409);
+    expect(await missingRes.json()).toMatchObject({ code: 'PATH_NOT_ACCESSIBLE' });
+
+    // 3. 422 MEDIA_ERROR with secret redaction
+    const mediaErrRes = await fetch(`${base}/v1/video/probe`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ remotePath: path.join(readRoot, 'video.mp4'), options: {} }),
+    });
+    expect(mediaErrRes.status).toBe(422);
+    const errBody = (await mediaErrRes.json()) as { code: string; message: string };
+    expect(errBody.code).toBe('MEDIA_ERROR');
+    expect(errBody.message).not.toContain('secret-leak');
+    expect(errBody.message).toContain('[REDACTED]');
+
+    // 4. 413 PAYLOAD_TOO_LARGE
+    const tooLarge = await fetch(`${base}/v1/image/metadata`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+      body: Buffer.alloc(128, 1),
+    });
+    expect(tooLarge.status).toBe(413);
+
+    // 5. Wire-encoded read-tags
+    const tagsRes = await fetch(`${base}/v1/metadata/read-tags`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ remotePath: path.join(readRoot, 'photo.jpg'), options: {} }),
+    });
+    expect(tagsRes.status).toBe(200);
+    expect(await tagsRes.json()).toMatchObject({
+      Make: 'TestCam',
+      DateTimeOriginal: { __irrType: 'ExifDateTime', year: 2026 },
+    });
+
+    // 6. Multipart copy-tag-group
+    const form = new FormData();
+    form.set('options', JSON.stringify({ tagGroup: 'All' }));
+    form.set('source', new Blob([Buffer.from('src')]), 'src.jpg');
+    form.set('target', new Blob([Buffer.from('tgt')]), 'tgt.jpg');
+    const copyRes = await fetch(`${base}/v1/exif/copy-tag-group`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: form,
+    });
+    expect(copyRes.status).toBe(200);
+    expect(Buffer.from(await copyRes.arrayBuffer()).toString()).toBe('tgt-copied');
+
+    // 7. JSON path mode copy-tag-group (never mutates source/target on read-only root)
+    await fs.writeFile(path.join(readRoot, 'src.jpg'), 'src-ro');
+    await fs.writeFile(path.join(readRoot, 'tgt.jpg'), 'tgt-ro');
+    const copyPathRes = await fetch(`${base}/v1/exif/copy-tag-group`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tagGroup: 'Exif',
+        remoteSourcePath: path.join(readRoot, 'src.jpg'),
+        remoteTargetPath: path.join(readRoot, 'tgt.jpg'),
+      }),
+    });
+    expect(copyPathRes.status).toBe(200);
+    expect(Buffer.from(await copyPathRes.arrayBuffer()).toString()).toBe('tgt-ro-copied');
+    expect(await fs.readFile(path.join(readRoot, 'tgt.jpg'), 'utf8')).toBe('tgt-ro');
+
+    // 8. Remaining endpoints: video/frame, video/probe-packets, image/metadata, metadata/extract-binary-tag, exif/embedded-images, exif/write
+    const frameRes = await fetch(`${base}/v1/video/frame`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ remotePath: path.join(readRoot, 'video.mp4'), options: {} }),
+    });
+    expect(frameRes.status).toBe(200);
+    expect(Buffer.from(await frameRes.arrayBuffer()).toString()).toBe('frame-jpeg');
+
+    const packetsRes = await fetch(`${base}/v1/video/probe-packets`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ remotePath: path.join(readRoot, 'video.mp4'), options: { streamIndex: 0 } }),
+    });
+    expect(packetsRes.status).toBe(200);
+    expect(await packetsRes.json()).toEqual({ keyframePts: [0] });
+
+    const metaRes = await fetch(`${base}/v1/image/metadata`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+      body: Buffer.from('img'),
+    });
+    expect(metaRes.status).toBe(200);
+    expect(await metaRes.json()).toEqual({ width: 1920, height: 1080 });
+
+    const binTagRes = await fetch(`${base}/v1/metadata/extract-binary-tag`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ remotePath: path.join(readRoot, 'photo.jpg'), options: { tagName: 'MotionPhotoVideo' } }),
+    });
+    expect(binTagRes.status).toBe(200);
+    expect(Buffer.from(await binTagRes.arrayBuffer()).toString()).toBe('bin-tag');
+
+    const embeddedRes = await fetch(`${base}/v1/exif/embedded-images`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ remotePath: path.join(readRoot, 'photo.jpg'), options: { tags: ['PreviewImage'] } }),
+    });
+    expect(embeddedRes.status).toBe(200);
+    expect(await embeddedRes.json()).toEqual([]);
+
+    const exifOut = path.join(writeRoot, 'exif-out.jpg');
+    const exifWriteRes = await fetch(`${base}/v1/exif/write`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'photo.jpg'),
+        remoteOutputPath: exifOut,
+        options: { tags: { orientation: '1' } },
+      }),
+    });
+    expect(exifWriteRes.status).toBe(200);
+    expect(await exifWriteRes.json()).toMatchObject({ writtenDirect: true, ok: true });
+    expect(await fs.readFile(exifOut, 'utf8')).toBe('photo-bytes-exif');
+    expect(await fs.readFile(path.join(readRoot, 'photo.jpg'), 'utf8')).toBe('photo-bytes');
+
+    // 9. Reject path escape with 403
+    const escapeWriteRes = await fetch(`${base}/v1/exif/write`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'photo.jpg'),
+        remoteOutputPath: path.join(readRoot, 'forbidden.jpg'),
+        options: { tags: {} },
+      }),
+    });
+    expect(escapeWriteRes.status).toBe(403);
+  });
+
+  it('dynamically imports Immich repositories with exact parameter mapping and sweeps stale temp files', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'irr-adapter-'));
+    closers.push(async () => {
+      await fs.rm(tmp, { recursive: true, force: true });
+    });
+
+    const tmpDir = path.join(tmp, 'scratch');
+    await fs.mkdir(tmpDir, { recursive: true });
+    await fs.writeFile(path.join(tmpDir, 'stale.irr.tmp'), 'stale');
+    await fs.writeFile(path.join(tmpDir, 'irr-old.mp4'), 'stale2');
+    await fs.writeFile(path.join(tmpDir, 'keep.txt'), 'keep');
+
+    const tfm = new TempFileManager(tmpDir, 1024);
+    await tfm.init();
+    expect(await fs.readdir(tmpDir)).toEqual(['keep.txt']);
+
+    const distDir = path.join(tmp, 'server/dist');
+    await fs.mkdir(path.join(distDir, 'repositories'), { recursive: true });
+    await fs.mkdir(path.join(distDir, 'cores'), { recursive: true });
+    await fs.writeFile(path.join(tmp, 'server/package.json'), JSON.stringify({ version: '4.0.1' }));
+
+    await fs.writeFile(
+      path.join(distDir, 'repositories/media.repository.js'),
+      `export class MediaRepository {
+        constructor(logger) { logger.setContext('MediaRepository'); }
+        async transcode(i, o, opts) { return [i, o, opts]; }
+        async getVideoFrame(i, opts) { return Buffer.from('f'); }
+        async probe(i, opts) { return { i, opts }; }
+        async probePackets(i, streamIndex) { return { i, streamIndex }; }
+        async decodeImage(i, opts) { return { close() {} }; }
+        async generateThumbnail(b, opts, out) {}
+        async generateThumbhash(b, opts) { return Buffer.from('h'); }
+        async getImageMetadata(i) { return { width: 10, height: 20 }; }
+        async getEmbeddedImages(i, tags) { return tags; }
+        async writeExif(tags, output) { return tags.k === 1 && output === '/out.jpg'; }
+        async copyTagGroup(tagGroup, source, target) { return tagGroup === 'All' && source === '/s' && target === '/t'; }
+      }`,
+    );
+    await fs.writeFile(
+      path.join(distDir, 'repositories/metadata.repository.js'),
+      `export class MetadataRepository {
+        constructor(logger) { logger.setContext('MetadataRepository'); }
+        async readTags(p) { return { path: p }; }
+        async extractBinaryTag(p, tagName) { return Buffer.from(p + ':' + tagName); }
+        async teardown() {}
+      }`,
+    );
+    await fs.writeFile(
+      path.join(distDir, 'cores/storage.core.js'),
+      `export class StorageCore {
+        static create() { return { async getVideoInterfaces() { return { dri: ['renderD128'], mali: true }; } }; }
+      }`,
+    );
+
+    const logs: string[] = [];
+    const logger = new StructuredLogger('info', (line) => logs.push(line));
+    logger.info('Bearer my-secret-token https://user:pass@host/path');
+    expect(logs[0]).not.toContain('my-secret-token');
+    expect(logs[0]).not.toContain('user:pass');
+
+    const exec = await createImmichRuntimeExecutor(distDir, logger);
+    expect(exec.immichVersion).toBe('4.0.1');
+    expect(await exec.getVideoInterfaces()).toEqual({ dri: ['renderD128'], mali: true });
+    expect(await exec.probePackets('/v.mp4', { streamIndex: 2 })).toEqual({ i: '/v.mp4', streamIndex: 2 });
+    expect(await exec.getEmbeddedImages('/a.jpg', { tags: ['PreviewImage'] })).toEqual(['PreviewImage']);
+    expect(await exec.writeExif({ k: 1 }, '/out.jpg')).toBe(true);
+    expect(await exec.copyTagGroup('All', '/s', '/t')).toBe(true);
+    expect((await exec.extractBinaryTag('/a.jpg', 'MP')).toString()).toBe('/a.jpg:MP');
+    await exec.teardown();
+  });
+});

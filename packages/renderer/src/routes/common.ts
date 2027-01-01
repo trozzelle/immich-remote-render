@@ -130,6 +130,7 @@ export async function sendFileOrDirectWrite(
     }
     const bytes = await ctx.tempFiles.atomicDirectWriteFromFile(outputFilePath, rechecked.path, {
       signal,
+      allowedWriteRoots: ctx.pathGuard.allowedWriteRoots,
       verifyContained: async () => {
         const verified = await ctx.pathGuard.resolveWritablePath(remoteOutputPath);
         if (!verified.ok) {

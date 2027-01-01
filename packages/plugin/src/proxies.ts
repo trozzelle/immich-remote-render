@@ -376,12 +376,10 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
     copyTagGroup: proto.copyTagGroup as (tagGroup: string, source: string, target: string) => Promise<boolean>,
   };
 
-  const signal = runtime.shutdownController.signal;
-
   proto.transcode = function (input: string, output: string | Writable, options: TranscodeOptions) {
     return runtime.policyGate.execute(
       'video',
-      (url) => runtime.httpClient.transcode(url, input, output, options, signal),
+      (url, attemptSignal) => runtime.httpClient.transcode(url, input, output, options, attemptSignal),
       () => orig.transcode.apply(this, [input, output, options]),
     );
   };
@@ -389,7 +387,7 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
   proto.getVideoFrame = function (input: string, options: Record<string, unknown>) {
     return runtime.policyGate.execute(
       'video',
-      (url) => runtime.httpClient.getVideoFrame(url, input, options ?? {}, signal),
+      (url, attemptSignal) => runtime.httpClient.getVideoFrame(url, input, options ?? {}, attemptSignal),
       () => orig.getVideoFrame.apply(this, [input, options]),
     );
   };
@@ -397,7 +395,7 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
   proto.probe = function (input: string, options?: ProbeOptions) {
     return runtime.policyGate.execute(
       'metadata',
-      (url) => runtime.httpClient.probe(url, input, options, signal),
+      (url, attemptSignal) => runtime.httpClient.probe(url, input, options, attemptSignal),
       () => orig.probe.apply(this, [input, options]),
     );
   };
@@ -409,7 +407,7 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
         : ((streamIndexOrOpts as { streamIndex: number }) ?? { streamIndex: 0 });
     return runtime.policyGate.execute(
       'metadata',
-      (url) => runtime.httpClient.probePackets(url, input, opts, signal),
+      (url, attemptSignal) => runtime.httpClient.probePackets(url, input, opts, attemptSignal),
       () => orig.probePackets.apply(this, [input, streamIndexOrOpts]),
     );
   };
@@ -417,8 +415,8 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
   proto.decodeImage = function (input: string | Buffer, options?: DecodeImageOptions) {
     return runtime.policyGate.execute(
       'thumbnail',
-      async (url) => {
-        const opened = await runtime.httpClient.openImageSession(url, input, options, signal);
+      async (url, attemptSignal) => {
+        const opened = await runtime.httpClient.openImageSession(url, input, options, attemptSignal);
         return new RemoteBitmap({
           sessionId: opened.sessionId,
           rendererUrl: url,
@@ -453,10 +451,10 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
     if (typeof input === 'string' || Buffer.isBuffer(input)) {
       return runtime.policyGate.execute(
         'thumbnail',
-        async (url) => {
-          const opened = await runtime.httpClient.openImageSession(url, input, {}, signal);
+        async (url, attemptSignal) => {
+          const opened = await runtime.httpClient.openImageSession(url, input, {}, attemptSignal);
           try {
-            await runtime.httpClient.generateSessionThumbnail(url, opened.sessionId, options, output, signal);
+            await runtime.httpClient.generateSessionThumbnail(url, opened.sessionId, options, output, attemptSignal);
           } finally {
             await runtime.httpClient.closeImageSession(url, opened.sessionId);
           }
@@ -485,10 +483,10 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
     if (typeof input === 'string' || Buffer.isBuffer(input)) {
       return runtime.policyGate.execute(
         'thumbnail',
-        async (url) => {
-          const opened = await runtime.httpClient.openImageSession(url, input, {}, signal);
+        async (url, attemptSignal) => {
+          const opened = await runtime.httpClient.openImageSession(url, input, {}, attemptSignal);
           try {
-            return await runtime.httpClient.generateSessionThumbhash(url, opened.sessionId, options, signal);
+            return await runtime.httpClient.generateSessionThumbhash(url, opened.sessionId, options, attemptSignal);
           } finally {
             await runtime.httpClient.closeImageSession(url, opened.sessionId);
           }
@@ -503,7 +501,7 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
   proto.getImageMetadata = function (input: string | Buffer) {
     return runtime.policyGate.execute(
       'thumbnail',
-      (url) => runtime.httpClient.getImageMetadata(url, input, signal),
+      (url, attemptSignal) => runtime.httpClient.getImageMetadata(url, input, attemptSignal),
       () => orig.getImageMetadata.apply(this, [input]),
     );
   };
@@ -516,8 +514,8 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
     }
     return runtime.policyGate.execute(
       'metadata',
-      async (url) => {
-        const raw = await runtime.httpClient.getEmbeddedImages(url, input, parsed.data, signal);
+      async (url, attemptSignal) => {
+        const raw = await runtime.httpClient.getEmbeddedImages(url, input, parsed.data, attemptSignal);
         const ctors = await runtime.resolveExifConstructors();
         return decodeWireValue(raw, ctors);
       },
@@ -529,7 +527,7 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
     const encodedTags = encodeWireValue(tags) as Record<string, unknown>;
     return runtime.policyGate.execute(
       'thumbnail',
-      (url) => runtime.httpClient.writeExif(url, output, { tags: encodedTags }, signal),
+      (url, attemptSignal) => runtime.httpClient.writeExif(url, output, { tags: encodedTags }, attemptSignal),
       () => orig.writeExif.apply(this, [tags, output]),
     );
   };
@@ -541,7 +539,7 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
     }
     return runtime.policyGate.execute(
       'thumbnail',
-      (url) => runtime.httpClient.copyTagGroup(url, source, target, parsed.data, signal),
+      (url, attemptSignal) => runtime.httpClient.copyTagGroup(url, source, target, parsed.data, attemptSignal),
       () => orig.copyTagGroup.apply(this, [tagGroup, source, target]),
     );
   };
@@ -568,13 +566,11 @@ export function patchMetadataRepository(MetadataRepositoryClass: AnyConstructor,
     extractBinaryTag: proto.extractBinaryTag as (input: string, tagName: unknown) => Promise<Buffer>,
   };
 
-  const signal = runtime.shutdownController.signal;
-
   proto.readTags = function (input: string, options?: ReadTagsOptions) {
     return runtime.policyGate.execute(
       'metadata',
-      async (url) => {
-        const raw = await runtime.httpClient.readTags(url, input, options, signal);
+      async (url, attemptSignal) => {
+        const raw = await runtime.httpClient.readTags(url, input, options, attemptSignal);
         const ctors = await runtime.resolveExifConstructors();
         return decodeWireValue(raw, ctors);
       },
@@ -590,7 +586,7 @@ export function patchMetadataRepository(MetadataRepositoryClass: AnyConstructor,
     }
     return runtime.policyGate.execute(
       'metadata',
-      (url) => runtime.httpClient.extractBinaryTag(url, input, parsed.data, signal),
+      (url, attemptSignal) => runtime.httpClient.extractBinaryTag(url, input, parsed.data, attemptSignal),
       () => orig.extractBinaryTag.apply(this, [input, tagNameOrOpts]),
     );
   };
@@ -647,6 +643,12 @@ export function patchStorageCore(StorageCoreClass: AnyConstructor, runtime: Plug
             : runtime.health.getCapabilities();
         if (caps) {
           return caps.videoInterfaces;
+        }
+        // Under wait policy on a cold GPU-less host before the first renderer responds,
+        // expose a default render node placeholder so Immich's VAAPI/QSV command builder
+        // reaches our patched transcode() wait gate instead of failing early on dri=[].
+        if (videoPolicy === 'wait' && localFallback.dri.length === 0) {
+          return { dri: ['/dev/dri/renderD128'], mali: false };
         }
       }
       return localFallback;

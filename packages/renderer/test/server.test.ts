@@ -462,6 +462,7 @@ describe('renderer HTTP server', () => {
       RENDERER_MAX_VIDEO_CONCURRENCY: '1',
       RENDERER_MAX_QUEUED_JOBS: '0',
       RENDERER_REQUEST_TIMEOUT_MS: '80',
+      RENDERER_VIDEO_TIMEOUT_MS: '80',
     });
 
     const srv = await createRendererServer({ config: cfg, executor });

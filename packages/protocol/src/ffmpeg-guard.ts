@@ -303,18 +303,22 @@ const SAFE_ENCODER_VAL_RE = /^[A-Za-z0-9._+\-,()]+$/;
 const FORBIDDEN_FILTER_KEY_RE = /\b(?:file|filename|stats|log|csv|script|url|uri)\s*=/i;
 
 function tokenizeOptionEntry(entry: string, label: string): string[] {
-  // Match fluent-ffmpeg's custom option splitting (splits on spaces inside single-string flags)
-  // while rejecting multi-token injection or whitespace-embedded values.
-  const trimmed = entry.trim();
-  if (!trimmed) return [];
-  if (!/\s/.test(trimmed)) {
-    return [trimmed];
+  // Match fluent-ffmpeg's exact splitting (lib/options/custom.js splits only on a single literal space
+  // when splitting a combined "-flag value" entry). Reject leading/trailing whitespace, tabs, or >2 parts.
+  if (entry.length === 0) {
+    throw new Error(`Empty FFmpeg option in ${label}`);
   }
-  const parts = trimmed.split(/\s+/);
-  if (parts.length === 2 && parts[0]!.startsWith('-')) {
+  if (/[\t\v\f\r\n]/.test(entry) || entry !== entry.trim()) {
+    throw new Error(`Disallowed whitespace in FFmpeg option in ${label}`);
+  }
+  if (!entry.includes(' ')) {
+    return [entry];
+  }
+  const parts = entry.split(' ');
+  if (parts.length === 2 && parts[0]!.length > 0 && parts[1]!.length > 0 && parts[0]!.startsWith('-')) {
     return parts;
   }
-  throw new Error(`Disallowed multi-token FFmpeg option in ${label}: ${trimmed}`);
+  throw new Error(`Disallowed multi-token FFmpeg option in ${label}: ${entry}`);
 }
 
 function validateFilterGraph(flag: string, expr: string): void {
@@ -385,7 +389,7 @@ function validateOptionList(rawOptions: string[], allowed: Set<string>, label: s
     if (FORBIDDEN_FLAGS.has(token) || FORBIDDEN_FLAGS.has(baseFlag)) {
       throw new Error(`Forbidden FFmpeg option in ${label}: ${token}`);
     }
-    const isAllowedDynamicBsf = label === 'outputOptions' && DYNAMIC_OUTPUT_BSF_RE.test(token);
+    const isAllowedDynamicBsf = DYNAMIC_OUTPUT_BSF_RE.test(token);
     if (!allowed.has(token) && !isAllowedDynamicBsf) {
       throw new Error(`Disallowed FFmpeg option in ${label}: ${token}`);
     }

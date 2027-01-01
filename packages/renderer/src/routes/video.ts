@@ -61,7 +61,7 @@ export async function handleVideoTranscode(req: IncomingMessage, res: ServerResp
 }
 
 export async function handleVideoFrame(req: IncomingMessage, res: ServerResponse, ctx: RouteContext): Promise<void> {
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.videoTimeoutMs);
   let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
@@ -82,7 +82,7 @@ export async function handleVideoFrame(req: IncomingMessage, res: ServerResponse
 }
 
 export async function handleVideoProbe(req: IncomingMessage, res: ServerResponse, ctx: RouteContext): Promise<void> {
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.videoTimeoutMs);
   let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
@@ -105,7 +105,7 @@ export async function handleVideoProbePackets(
   res: ServerResponse,
   ctx: RouteContext,
 ): Promise<void> {
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.videoTimeoutMs);
   let cleanupInput: (() => Promise<void>) | undefined;
 
   try {

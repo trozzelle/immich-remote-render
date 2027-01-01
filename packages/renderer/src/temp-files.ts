@@ -155,11 +155,75 @@ export class TempFileManager {
     }
   }
 
+  private async openContainedParentDir(
+    targetDir: string,
+    allowedWriteRoots: readonly string[],
+  ): Promise<{ handle: fs.FileHandle; useProcAnchor: boolean }> {
+    const dirFlags =
+      fsSync.constants.O_RDONLY |
+      (fsSync.constants.O_DIRECTORY ?? 0) |
+      (fsSync.constants.O_NOFOLLOW ?? 0);
+
+    // Find the deepest canonical allowedWriteRoot containing targetDir.
+    const sortedRoots = [...allowedWriteRoots].sort((a, b) => b.length - a.length);
+    const matchedRoot = sortedRoots.find(
+      (root) => targetDir === root || targetDir.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`),
+    );
+    if (!matchedRoot) {
+      throw new Error('Direct-write target directory is outside allowed write roots');
+    }
+
+    const rel = path.relative(matchedRoot, targetDir);
+    const segments = rel ? rel.split(path.sep).filter(Boolean) : [];
+    for (const seg of segments) {
+      if (seg === '.' || seg === '..') {
+        throw new Error('Invalid path segment in direct-write target directory');
+      }
+    }
+
+    let currentFh = await fs.open(matchedRoot, dirFlags);
+    let currentPath = matchedRoot;
+    const useProcAnchor = process.platform === 'linux' && fsSync.existsSync(`/proc/self/fd/${currentFh.fd}`);
+
+    try {
+      for (const seg of segments) {
+        const nextAnchor = useProcAnchor ? `/proc/self/fd/${currentFh.fd}/${seg}` : path.join(currentPath, seg);
+        try {
+          await fs.mkdir(nextAnchor, 0o755);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+            throw err;
+          }
+        }
+        const nextFh = await fs.open(nextAnchor, dirFlags);
+        await currentFh.close().catch(() => {});
+        currentFh = nextFh;
+        currentPath = path.join(currentPath, seg);
+      }
+
+      // Verify the pinned descriptor's canonical path stays contained inside matchedRoot.
+      const resolvedPinned = useProcAnchor
+        ? await fs.realpath(`/proc/self/fd/${currentFh.fd}`)
+        : await fs.realpath(currentPath);
+      if (
+        resolvedPinned !== matchedRoot &&
+        !resolvedPinned.startsWith(matchedRoot.endsWith(path.sep) ? matchedRoot : `${matchedRoot}${path.sep}`)
+      ) {
+        throw new Error('Pinned direct-write directory escaped allowed write root');
+      }
+      return { handle: currentFh, useProcAnchor };
+    } catch (err) {
+      await currentFh.close().catch(() => {});
+      throw err;
+    }
+  }
+
   async atomicDirectWriteFromFile(
     sourcePath: string,
     targetPath: string,
     options?: {
       signal?: AbortSignal;
+      allowedWriteRoots?: readonly string[];
       verifyContained?: (dirPath: string) => Promise<void>;
     },
   ): Promise<number> {
@@ -169,23 +233,22 @@ export class TempFileManager {
     }
 
     const parentDir = path.dirname(targetPath);
-    await fs.mkdir(parentDir, { recursive: true });
-    if (options?.verifyContained) {
-      await options.verifyContained(parentDir);
-    }
+    const { handle: parentFh, useProcAnchor } =
+      options?.allowedWriteRoots && options.allowedWriteRoots.length > 0
+        ? await this.openContainedParentDir(parentDir, options.allowedWriteRoots)
+        : await (async () => {
+            await fs.mkdir(parentDir, { recursive: true });
+            const dirFlags =
+              fsSync.constants.O_RDONLY |
+              (fsSync.constants.O_DIRECTORY ?? 0) |
+              (fsSync.constants.O_NOFOLLOW ?? 0);
+            const h = await fs.open(parentDir, dirFlags);
+            return { handle: h, useProcAnchor: process.platform === 'linux' && fsSync.existsSync(`/proc/self/fd/${h.fd}`) };
+          })();
 
-    const dirFlags =
-      fsSync.constants.O_RDONLY |
-      (fsSync.constants.O_DIRECTORY ?? 0) |
-      (fsSync.constants.O_NOFOLLOW ?? 0);
-    const parentFh = await fs.open(parentDir, dirFlags);
     const targetName = path.basename(targetPath);
     const tmpName = `${targetName}.irr.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    // On Linux, anchor creation/stat/rename/cleanup directly through the pinned directory fd
-    // (/proc/self/fd/<dirFd>/<name>) so ancestor directory swaps cannot redirect writes.
-    const procDirPrefix = process.platform === 'linux' ? `/proc/self/fd/${parentFh.fd}` : null;
-    const useProcAnchor = procDirPrefix !== null && fsSync.existsSync(procDirPrefix);
-    const anchorDir = useProcAnchor ? procDirPrefix : parentDir;
+    const anchorDir = useProcAnchor ? `/proc/self/fd/${parentFh.fd}` : parentDir;
     const anchoredTmp = path.join(anchorDir, tmpName);
     const anchoredTarget = path.join(anchorDir, targetName);
     let fh: fs.FileHandle | undefined;

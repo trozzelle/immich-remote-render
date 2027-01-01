@@ -690,7 +690,7 @@ export class RendererHttpClient {
       urlPath: '/v1/video/frame',
       input: inputPath,
       requestOptions: options,
-      timeoutMs: this.requestTimeoutMs,
+      timeoutMs: this.videoTimeoutMs,
       signal,
       handleResponse: (res) => {
         assertOctetStreamContentType(res, '/v1/video/frame');
@@ -710,7 +710,7 @@ export class RendererHttpClient {
       urlPath: '/v1/video/probe',
       input: inputPath,
       requestOptions: options ?? {},
-      timeoutMs: this.requestTimeoutMs,
+      timeoutMs: this.videoTimeoutMs,
       signal,
       handleResponse: async (res) => {
         const buf = await readFullBuffer(res);
@@ -730,7 +730,7 @@ export class RendererHttpClient {
       urlPath: '/v1/video/probe-packets',
       input: inputPath,
       requestOptions: options,
-      timeoutMs: this.requestTimeoutMs,
+      timeoutMs: this.videoTimeoutMs,
       signal,
       handleResponse: async (res) => {
         const buf = await readFullBuffer(res);

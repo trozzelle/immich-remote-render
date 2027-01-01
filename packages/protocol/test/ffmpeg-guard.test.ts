@@ -75,11 +75,22 @@ describe('validateFfmpegOptions', () => {
       ),
     ).toEqual({ ok: true });
 
-    // Stock QSV + AV1 mbr + thumbnail -bsf:<index>
+    // Stock QSV + AV1 mbr + thumbnail input -bsf:<index>
     expect(
       validateFfmpegOptions(
-        ['-init_hw_device', 'qsv=hw,child_device=/dev/dri/renderD128', '-filter_hw_device', 'hw', '-hwaccel', 'qsv', '-async_depth', '4'],
-        ['-c:v', 'h264_qsv', '-vf', 'scale_qsv=w=1280:h=-2:async_depth=4:mode=hq:format=nv12', '-bsf:0', 'h264_metadata=colour_primaries=1'],
+        [
+          '-init_hw_device',
+          'qsv=hw,child_device=/dev/dri/renderD128',
+          '-filter_hw_device',
+          'hw',
+          '-hwaccel',
+          'qsv',
+          '-async_depth',
+          '4',
+          '-bsf:0',
+          'h264_metadata=colour_primaries=1',
+        ],
+        ['-c:v', 'h264_qsv', '-vf', 'scale_qsv=w=1280:h=-2:async_depth=4:mode=hq:format=nv12', '-bsf:v', 'vp9_raw_reorder,vp9_superframe'],
       ),
     ).toEqual({ ok: true });
 
@@ -97,6 +108,8 @@ describe('validateFfmpegOptions', () => {
     expect(() => validateFfmpegOptions([], ['-x265-params:v', 'csv=out.csv'])).toThrow(/Disallowed/i);
     expect(() => validateFfmpegOptions([], ['-x264-params', 'stats=x264.log'])).toThrow(/Disallowed encoder param/i);
     expect(() => validateFfmpegOptions([], ['-c:v libx264 -i /etc/passwd'])).toThrow(/multi-token/i);
+    expect(() => validateFfmpegOptions([], [' -c:v', 'libx264'])).toThrow(/whitespace/i);
+    expect(() => validateFfmpegOptions([], ['-c:v\tlibx264'])).toThrow(/whitespace/i);
     expect(() => validateFfmpegOptions([], ['-protocol_whitelist', 'file,http,tcp'])).toThrow(/Forbidden/i);
     expect(() => validateFfmpegOptions([], ['-passlogfile', 'evil.log'])).toThrow(/Forbidden/i);
     expect(() => validateFfmpegOptions([], ['/tmp/extra-output.mp4'])).toThrow(/positional/i);

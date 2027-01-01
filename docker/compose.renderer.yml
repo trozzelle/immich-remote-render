@@ -1,0 +1,49 @@
+name: immich-remote-renderer
+
+services:
+  immich-remote-renderer:
+    image: ${IRR_IMAGE:-immich-remote-renderer:v4.0.1}
+    container_name: immich_remote_renderer
+    restart: unless-stopped
+    ports:
+      - '${RENDERER_PORT:-3004}:3004'
+    environment:
+      RENDERER_HOST: '0.0.0.0'
+      RENDERER_PORT: '3004'
+      RENDERER_API_KEY: ${RENDERER_API_KEY:?Set RENDERER_API_KEY}
+      RENDERER_TMP_DIR: /tmp/immich-remote-render
+      RENDERER_MAX_VIDEO_CONCURRENCY: ${RENDERER_MAX_VIDEO_CONCURRENCY:-2}
+      RENDERER_MAX_IMAGE_CONCURRENCY: ${RENDERER_MAX_IMAGE_CONCURRENCY:-4}
+      RENDERER_MAX_METADATA_CONCURRENCY: ${RENDERER_MAX_METADATA_CONCURRENCY:-4}
+      RENDERER_MAX_QUEUED_JOBS: ${RENDERER_MAX_QUEUED_JOBS:-32}
+      RENDERER_MAX_SESSIONS: ${RENDERER_MAX_SESSIONS:-64}
+      RENDERER_SESSION_TTL_MS: ${RENDERER_SESSION_TTL_MS:-120000}
+      RENDERER_LOG_LEVEL: ${RENDERER_LOG_LEVEL:-info}
+      # Optional shared-mount fast path (uncomment with the matching volume below):
+      # RENDERER_ALLOWED_ROOTS: /mnt/immich-data
+      # RENDERER_ALLOWED_WRITE_ROOTS: /mnt/immich-data
+    tmpfs:
+      - /tmp/immich-remote-render:rw,noexec,nosuid
+    # volumes:
+    #   - /path/to/immich/library:/mnt/immich-data:ro
+
+  immich-remote-renderer-nvidia:
+    profiles: ['nvidia']
+    extends:
+      service: immich-remote-renderer
+    container_name: immich_remote_renderer_nvidia
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, video, compute, utility]
+
+  immich-remote-renderer-vaapi:
+    profiles: ['vaapi']
+    extends:
+      service: immich-remote-renderer
+    container_name: immich_remote_renderer_vaapi
+    devices:
+      - /dev/dri:/dev/dri

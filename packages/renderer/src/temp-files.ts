@@ -251,6 +251,7 @@ export class TempFileManager {
     const anchorDir = useProcAnchor ? `/proc/self/fd/${parentFh.fd}` : parentDir;
     const anchoredTmp = path.join(anchorDir, tmpName);
     const anchoredTarget = path.join(anchorDir, targetName);
+    const allowedRoots = options?.allowedWriteRoots ?? [];
     let fh: fs.FileHandle | undefined;
     try {
       const pinnedStat = await parentFh.stat();
@@ -258,7 +259,17 @@ export class TempFileManager {
         throw new Error('Direct-write parent is not a directory');
       }
       const verifyParentIdentity = async () => {
-        if (useProcAnchor) return;
+        if (useProcAnchor && allowedRoots.length > 0) {
+          const pinnedReal = await fs.realpath(`/proc/self/fd/${parentFh.fd}`);
+          const stillContained = allowedRoots.some(
+            (root) =>
+              pinnedReal === root ||
+              pinnedReal.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`),
+          );
+          if (!stillContained) {
+            throw new Error('Pinned direct-write directory moved outside allowed write roots');
+          }
+        }
         const currentParentStat = await fs.lstat(parentDir);
         if (
           currentParentStat.isSymbolicLink() ||

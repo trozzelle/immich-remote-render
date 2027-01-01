@@ -230,7 +230,6 @@ async function runSessionBitmapOp<T>(
 
   const waitTimeoutMs = runtime.config.waitTimeoutMs;
   const deadlineMs = waitTimeoutMs > 0 ? Date.now() + waitTimeoutMs : undefined;
-  let isRetry = false;
 
   while (true) {
     if (bitmap.closed) {
@@ -241,14 +240,14 @@ async function runSessionBitmapOp<T>(
       abortErr.name = 'AbortError';
       throw abortErr;
     }
-    if (isRetry && deadlineMs !== undefined && Date.now() >= deadlineMs) {
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
       throw new RendererUnavailableError(`Timed out waiting for image session recovery after ${waitTimeoutMs}ms`);
     }
 
     const attemptUrl = bitmap.rendererUrl;
     const attemptSessionId = bitmap.sessionId;
     const attemptSignal =
-      isRetry && deadlineMs !== undefined
+      deadlineMs !== undefined
         ? AbortSignal.any([
             runtime.shutdownController.signal,
             AbortSignal.timeout(Math.max(1, deadlineMs - Date.now())),
@@ -277,7 +276,6 @@ async function runSessionBitmapOp<T>(
         return localOp(localBmp);
       }
 
-      isRetry = true;
       if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
         throw new RendererUnavailableError(`Timed out waiting for image session recovery after ${waitTimeoutMs}ms`, {
           cause: err,
@@ -456,7 +454,7 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
           try {
             await runtime.httpClient.generateSessionThumbnail(url, opened.sessionId, options, output, attemptSignal);
           } finally {
-            await runtime.httpClient.closeImageSession(url, opened.sessionId);
+            await runtime.httpClient.closeImageSession(url, opened.sessionId, attemptSignal);
           }
         },
         () => orig.generateThumbnail.apply(this, [input, options, output]),
@@ -488,7 +486,7 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
           try {
             return await runtime.httpClient.generateSessionThumbhash(url, opened.sessionId, options, attemptSignal);
           } finally {
-            await runtime.httpClient.closeImageSession(url, opened.sessionId);
+            await runtime.httpClient.closeImageSession(url, opened.sessionId, attemptSignal);
           }
         },
         () => orig.generateThumbhash.apply(this, [input, options]),
@@ -648,7 +646,7 @@ export function patchStorageCore(StorageCoreClass: AnyConstructor, runtime: Plug
         // expose a default render node placeholder so Immich's VAAPI/QSV command builder
         // reaches our patched transcode() wait gate instead of failing early on dri=[].
         if (videoPolicy === 'wait' && localFallback.dri.length === 0) {
-          return { dri: ['/dev/dri/renderD128'], mali: false };
+          return { dri: ['renderD128'], mali: false };
         }
       }
       return localFallback;

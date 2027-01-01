@@ -19,7 +19,7 @@ export async function handleMetadataReadTags(
   res: ServerResponse,
   ctx: RouteContext,
 ): Promise<void> {
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.videoTimeoutMs);
   let cleanupInput: (() => Promise<void>) | undefined;
 
   try {

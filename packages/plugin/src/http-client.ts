@@ -885,7 +885,7 @@ export class RendererHttpClient {
       urlPath: '/v1/metadata/read-tags',
       input: inputPath,
       requestOptions: options ?? {},
-      timeoutMs: this.requestTimeoutMs,
+      timeoutMs: this.videoTimeoutMs,
       signal,
       handleResponse: async (res) => {
         const buf = await readFullBuffer(res);

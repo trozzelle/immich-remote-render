@@ -33,10 +33,11 @@ function assertSafeFfmpegOptions(inputOptions: string[], outputOptions: string[]
   }
 }
 
-const FRAME_COUNT_FLAG_RE = /^(?:-vframes|-frames(?::[^\s]+)?)$/;
+const VIDEO_FRAME_COUNT_FLAG_RE = /^(?:-vframes|-frames(?::v(?::\d+)?)?)$/;
+const ANY_FRAME_COUNT_FLAG_RE = /^(?:-vframes|-frames(?::[^\s]+)?)$/;
 
 function enforceSingleFrameOptions(outputOptions: string[]): string[] {
-  let hasSingleFrame = false;
+  let hasVideoSingleFrame = false;
   for (let i = 0; i < outputOptions.length; i++) {
     const raw = outputOptions[i]!.trim();
     if (!raw) continue;
@@ -44,90 +45,117 @@ function enforceSingleFrameOptions(outputOptions: string[]): string[] {
     if (spaceIdx > 0) {
       const flag = raw.slice(0, spaceIdx);
       const val = raw.slice(spaceIdx + 1).trim();
-      if (FRAME_COUNT_FLAG_RE.test(flag)) {
+      if (ANY_FRAME_COUNT_FLAG_RE.test(flag)) {
         if (val !== '1') {
           throw new HttpRouteError(400, 'BAD_REQUEST', `Video frame extraction requires single-frame count (got ${flag} ${val})`);
         }
-        hasSingleFrame = true;
+        if (VIDEO_FRAME_COUNT_FLAG_RE.test(flag)) {
+          hasVideoSingleFrame = true;
+        }
       }
-    } else if (FRAME_COUNT_FLAG_RE.test(raw)) {
+    } else if (ANY_FRAME_COUNT_FLAG_RE.test(raw)) {
       const nextVal = outputOptions[i + 1]?.trim();
       if (nextVal !== '1') {
         throw new HttpRouteError(400, 'BAD_REQUEST', `Video frame extraction requires single-frame count (got ${raw} ${nextVal ?? ''})`);
       }
-      hasSingleFrame = true;
+      if (VIDEO_FRAME_COUNT_FLAG_RE.test(raw)) {
+        hasVideoSingleFrame = true;
+      }
       i += 1;
     }
   }
-  return hasSingleFrame ? [...outputOptions] : [...outputOptions, '-frames:v 1'];
+  return hasVideoSingleFrame ? [...outputOptions] : [...outputOptions, '-frames:v 1'];
 }
 
 export async function handleVideoTranscode(req: IncomingMessage, res: ServerResponse, ctx: RouteContext): Promise<void> {
   const startedAtMs = Date.now();
   const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.videoTimeoutMs);
-  let cleanupInput: (() => Promise<void>) | undefined;
-  let cleanupOutput: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, TranscodeOptionsSchema, { signal });
-    cleanupInput = input.cleanup;
+    await runWithSemaphore(ctx.semaphores.video, signal, async () => {
+      let cleanupInput: (() => Promise<void>) | undefined;
+      let cleanupOutput: (() => Promise<void>) | undefined;
+      try {
+        const input = await resolveSingleInput(req, ctx, TranscodeOptionsSchema, { signal });
+        cleanupInput = input.cleanup;
 
-    assertSafeFfmpegOptions(input.options.inputOptions, input.options.outputOptions);
+        assertSafeFfmpegOptions(input.options.inputOptions, input.options.outputOptions);
 
-    const outHandle = ctx.tempFiles.reserveTempFile(input.outputExt ?? '.mp4', '.out');
-    cleanupOutput = outHandle.cleanup;
+        const outHandle = ctx.tempFiles.reserveTempFile(input.outputExt ?? '.mp4', '.out');
+        cleanupOutput = outHandle.cleanup;
 
-    await runWithSemaphore(ctx.semaphores.video, signal, () =>
-      runMediaOp(signal, () => ctx.executor.transcode(input.inputPath, outHandle.path, input.options, signal)),
-    );
+        await runMediaOp(signal, () => ctx.executor.transcode(input.inputPath, outHandle.path, input.options, signal));
 
-    await sendFileOrDirectWrite(res, ctx, outHandle.path, input.remoteOutputPath, startedAtMs, undefined, signal);
+        const doneInput = cleanupInput;
+        cleanupInput = undefined;
+        await doneInput?.().catch(() => {});
+
+        await sendFileOrDirectWrite(res, ctx, outHandle.path, input.remoteOutputPath, startedAtMs, undefined, signal);
+      } finally {
+        await cleanupOutput?.().catch(() => {});
+        await cleanupInput?.().catch(() => {});
+      }
+    });
   } finally {
     cleanupTimer();
-    await cleanupOutput?.().catch(() => {});
-    await cleanupInput?.().catch(() => {});
   }
 }
 
 export async function handleVideoFrame(req: IncomingMessage, res: ServerResponse, ctx: RouteContext): Promise<void> {
   const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.videoTimeoutMs);
-  let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, VideoFrameOptionsSchema, { optionalOptions: true, signal });
-    cleanupInput = input.cleanup;
+    await runWithSemaphore(ctx.semaphores.video, signal, async () => {
+      let cleanupInput: (() => Promise<void>) | undefined;
+      try {
+        const input = await resolveSingleInput(req, ctx, VideoFrameOptionsSchema, { optionalOptions: true, signal });
+        cleanupInput = input.cleanup;
 
-    const safeOutputOptions = enforceSingleFrameOptions(input.options.outputOptions ?? []);
-    assertSafeFfmpegOptions(input.options.inputOptions ?? [], safeOutputOptions);
-    const frameOptions = { ...input.options, outputOptions: safeOutputOptions };
+        const safeOutputOptions = enforceSingleFrameOptions(input.options.outputOptions ?? []);
+        assertSafeFfmpegOptions(input.options.inputOptions ?? [], safeOutputOptions);
+        const frameOptions = { ...input.options, outputOptions: safeOutputOptions };
 
-    const frameBuffer = await runWithSemaphore(ctx.semaphores.video, signal, () =>
-      runMediaOp(signal, () => ctx.executor.getVideoFrame(input.inputPath, frameOptions, signal)),
-    );
+        const frameBuffer = await runMediaOp(signal, () =>
+          ctx.executor.getVideoFrame(input.inputPath, frameOptions, signal),
+        );
 
-    sendBinaryBuffer(res, ctx, frameBuffer);
+        const doneInput = cleanupInput;
+        cleanupInput = undefined;
+        await doneInput?.().catch(() => {});
+
+        sendBinaryBuffer(res, ctx, frameBuffer);
+      } finally {
+        await cleanupInput?.().catch(() => {});
+      }
+    });
   } finally {
     cleanupTimer();
-    await cleanupInput?.().catch(() => {});
   }
 }
 
 export async function handleVideoProbe(req: IncomingMessage, res: ServerResponse, ctx: RouteContext): Promise<void> {
   const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.videoTimeoutMs);
-  let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, ProbeOptionsSchema, { optionalOptions: true, signal });
-    cleanupInput = input.cleanup;
+    await runWithSemaphore(ctx.semaphores.metadata, signal, async () => {
+      let cleanupInput: (() => Promise<void>) | undefined;
+      try {
+        const input = await resolveSingleInput(req, ctx, ProbeOptionsSchema, { optionalOptions: true, signal });
+        cleanupInput = input.cleanup;
 
-    const info = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
-      runMediaOp(signal, () => ctx.executor.probe(input.inputPath, input.options, signal)),
-    );
+        const info = await runMediaOp(signal, () => ctx.executor.probe(input.inputPath, input.options, signal));
 
-    sendJson(res, 200, info);
+        const doneInput = cleanupInput;
+        cleanupInput = undefined;
+        await doneInput?.().catch(() => {});
+
+        sendJson(res, 200, info);
+      } finally {
+        await cleanupInput?.().catch(() => {});
+      }
+    });
   } finally {
     cleanupTimer();
-    await cleanupInput?.().catch(() => {});
   }
 }
 
@@ -137,19 +165,28 @@ export async function handleVideoProbePackets(
   ctx: RouteContext,
 ): Promise<void> {
   const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.videoTimeoutMs);
-  let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, ProbePacketsOptionsSchema, { signal });
-    cleanupInput = input.cleanup;
+    await runWithSemaphore(ctx.semaphores.metadata, signal, async () => {
+      let cleanupInput: (() => Promise<void>) | undefined;
+      try {
+        const input = await resolveSingleInput(req, ctx, ProbePacketsOptionsSchema, { signal });
+        cleanupInput = input.cleanup;
 
-    const packets = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
-      runMediaOp(signal, () => ctx.executor.probePackets(input.inputPath, input.options, signal)),
-    );
+        const packets = await runMediaOp(signal, () =>
+          ctx.executor.probePackets(input.inputPath, input.options, signal),
+        );
 
-    sendJson(res, 200, packets);
+        const doneInput = cleanupInput;
+        cleanupInput = undefined;
+        await doneInput?.().catch(() => {});
+
+        sendJson(res, 200, packets);
+      } finally {
+        await cleanupInput?.().catch(() => {});
+      }
+    });
   } finally {
     cleanupTimer();
-    await cleanupInput?.().catch(() => {});
   }
 }

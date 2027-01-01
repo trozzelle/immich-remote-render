@@ -31,20 +31,29 @@ export async function handleExifEmbeddedImages(
   ctx: RouteContext,
 ): Promise<void> {
   const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
-  let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, EmbeddedImagesOptionsSchema, { signal });
-    cleanupInput = input.cleanup;
+    await runWithSemaphore(ctx.semaphores.metadata, signal, async () => {
+      let cleanupInput: (() => Promise<void>) | undefined;
+      try {
+        const input = await resolveSingleInput(req, ctx, EmbeddedImagesOptionsSchema, { signal });
+        cleanupInput = input.cleanup;
 
-    const images = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
-      runMediaOp(signal, () => ctx.executor.getEmbeddedImages(input.inputPath, input.options, signal)),
-    );
+        const images = await runMediaOp(signal, () =>
+          ctx.executor.getEmbeddedImages(input.inputPath, input.options, signal),
+        );
 
-    sendJson(res, 200, encodeWireValue(images));
+        const doneInput = cleanupInput;
+        cleanupInput = undefined;
+        await doneInput?.().catch(() => {});
+
+        sendJson(res, 200, encodeWireValue(images));
+      } finally {
+        await cleanupInput?.().catch(() => {});
+      }
+    });
   } finally {
     cleanupTimer();
-    await cleanupInput?.().catch(() => {});
   }
 }
 
@@ -54,31 +63,33 @@ export async function handleExifWrite(req: IncomingMessage, res: ServerResponse,
   const contentType = (getHeaderString(req, 'content-type') ?? '').toLowerCase();
   const isJsonPathMode = contentType.includes('application/json');
 
-  let cleanupInput: (() => Promise<void>) | undefined;
-  let cleanupWork: (() => Promise<void>) | undefined;
-
   try {
-    const input = await resolveSingleInput(req, ctx, WriteExifOptionsSchema, { signal });
-    cleanupInput = input.cleanup;
+    await runWithSemaphore(ctx.semaphores.thumbnail, signal, async () => {
+      let cleanupInput: (() => Promise<void>) | undefined;
+      let cleanupWork: (() => Promise<void>) | undefined;
+      try {
+        const input = await resolveSingleInput(req, ctx, WriteExifOptionsSchema, { signal });
+        cleanupInput = input.cleanup;
 
-    // Never mutate a shared-mount read file in place; work on a temp copy in JSON path mode.
-    let targetPath = input.inputPath;
-    if (isJsonPathMode) {
-      const workCopy = await ctx.tempFiles.copyToTemp(input.inputPath);
-      cleanupWork = workCopy.cleanup;
-      targetPath = workCopy.path;
-    }
+        // Never mutate a shared-mount read file in place; work on a temp copy in JSON path mode.
+        let targetPath = input.inputPath;
+        if (isJsonPathMode) {
+          const workCopy = await ctx.tempFiles.copyToTemp(input.inputPath);
+          cleanupWork = workCopy.cleanup;
+          targetPath = workCopy.path;
+        }
 
-    const decodedTags = decodeWireValue(input.options.tags) as Record<string, unknown>;
-    const ok = await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>
-      runMediaOp(signal, () => ctx.executor.writeExif(decodedTags, targetPath, signal)),
-    );
+        const decodedTags = decodeWireValue(input.options.tags) as Record<string, unknown>;
+        const ok = await runMediaOp(signal, () => ctx.executor.writeExif(decodedTags, targetPath, signal));
 
-    await sendFileOrDirectWrite(res, ctx, targetPath, input.remoteOutputPath, startedAtMs, ok, signal);
+        await sendFileOrDirectWrite(res, ctx, targetPath, input.remoteOutputPath, startedAtMs, ok, signal);
+      } finally {
+        await cleanupWork?.().catch(() => {});
+        await cleanupInput?.().catch(() => {});
+      }
+    });
   } finally {
     cleanupTimer();
-    await cleanupWork?.().catch(() => {});
-    await cleanupInput?.().catch(() => {});
   }
 }
 
@@ -274,73 +285,75 @@ export async function handleExifCopyTagGroup(
   const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
   const contentType = (getHeaderString(req, 'content-type') ?? '').toLowerCase();
 
-  let cleanupSource: (() => Promise<void>) | undefined;
-  let cleanupTarget: (() => Promise<void>) | undefined;
-
   try {
-    let tagGroup: string;
-    let sourcePath: string;
-    let targetPath: string;
-    let remoteOutputPath: string | undefined;
-
-    if (contentType.includes('application/json')) {
-      const body = await readJsonBody(req, CopyTagGroupPathBodySchema, signal);
-      remoteOutputPath = await validateOptionalWritePath(ctx.pathGuard, body.remoteOutputPath);
-
-      const openedSource = await ctx.pathGuard.openContainedReadableFile(body.remoteSourcePath);
-      if (!openedSource.ok) {
-        throw new HttpRouteError(
-          openedSource.status,
-          openedSource.status === 409 ? 'PATH_NOT_ACCESSIBLE' : 'FORBIDDEN',
-          openedSource.reason,
-          { remotePath: body.remoteSourcePath },
-        );
-      }
-      const pinnedSource = await ctx.tempFiles.exposePinnedReadableFile(openedSource.file, signal);
-      cleanupSource = pinnedSource.cleanup;
-
-      const openedTarget = await ctx.pathGuard.openContainedReadableFile(body.remoteTargetPath);
-      if (!openedTarget.ok) {
-        throw new HttpRouteError(
-          openedTarget.status,
-          openedTarget.status === 409 ? 'PATH_NOT_ACCESSIBLE' : 'FORBIDDEN',
-          openedTarget.reason,
-          { remotePath: body.remoteTargetPath },
-        );
-      }
-      const pinnedTarget = await ctx.tempFiles.exposePinnedReadableFile(openedTarget.file, signal);
+    await runWithSemaphore(ctx.semaphores.thumbnail, signal, async () => {
+      let cleanupSource: (() => Promise<void>) | undefined;
+      let cleanupTarget: (() => Promise<void>) | undefined;
       try {
-        const targetWork = await ctx.tempFiles.copyToTemp(pinnedTarget.path, openedTarget.file.canonicalPath);
-        cleanupTarget = targetWork.cleanup;
-        targetPath = targetWork.path;
+        let tagGroup: string;
+        let sourcePath: string;
+        let targetPath: string;
+        let remoteOutputPath: string | undefined;
+
+        if (contentType.includes('application/json')) {
+          const body = await readJsonBody(req, CopyTagGroupPathBodySchema, signal);
+          remoteOutputPath = await validateOptionalWritePath(ctx.pathGuard, body.remoteOutputPath);
+
+          const openedSource = await ctx.pathGuard.openContainedReadableFile(body.remoteSourcePath);
+          if (!openedSource.ok) {
+            throw new HttpRouteError(
+              openedSource.status,
+              openedSource.status === 409 ? 'PATH_NOT_ACCESSIBLE' : 'FORBIDDEN',
+              openedSource.reason,
+              { remotePath: body.remoteSourcePath },
+            );
+          }
+          const pinnedSource = await ctx.tempFiles.exposePinnedReadableFile(openedSource.file, signal);
+          cleanupSource = pinnedSource.cleanup;
+
+          const openedTarget = await ctx.pathGuard.openContainedReadableFile(body.remoteTargetPath);
+          if (!openedTarget.ok) {
+            throw new HttpRouteError(
+              openedTarget.status,
+              openedTarget.status === 409 ? 'PATH_NOT_ACCESSIBLE' : 'FORBIDDEN',
+              openedTarget.reason,
+              { remotePath: body.remoteTargetPath },
+            );
+          }
+          const pinnedTarget = await ctx.tempFiles.exposePinnedReadableFile(openedTarget.file, signal);
+          try {
+            const targetWork = await ctx.tempFiles.copyToTemp(pinnedTarget.path, openedTarget.file.canonicalPath);
+            cleanupTarget = targetWork.cleanup;
+            targetPath = targetWork.path;
+          } finally {
+            await pinnedTarget.cleanup().catch(() => {});
+          }
+
+          tagGroup = body.tagGroup;
+          sourcePath = pinnedSource.path;
+        } else if (contentType.includes('multipart/form-data')) {
+          const rawRemoteOutput = decodeRemoteOutputPathHeader(getHeaderString(req, 'x-irr-remote-output-path'));
+          remoteOutputPath = await validateOptionalWritePath(ctx.pathGuard, rawRemoteOutput);
+          const parsed = await parseMultipartCopyTagGroup(req, ctx, signal);
+          cleanupSource = parsed.source.cleanup;
+          cleanupTarget = parsed.target.cleanup;
+
+          tagGroup = parsed.tagGroup;
+          sourcePath = parsed.source.path;
+          targetPath = parsed.target.path;
+        } else {
+          throw new HttpRouteError(400, 'BAD_REQUEST', 'Expected application/json or multipart/form-data');
+        }
+
+        const ok = await runMediaOp(signal, () => ctx.executor.copyTagGroup(tagGroup, sourcePath, targetPath, signal));
+
+        await sendFileOrDirectWrite(res, ctx, targetPath, remoteOutputPath, startedAtMs, ok, signal);
       } finally {
-        await pinnedTarget.cleanup().catch(() => {});
+        await cleanupSource?.().catch(() => {});
+        await cleanupTarget?.().catch(() => {});
       }
-
-      tagGroup = body.tagGroup;
-      sourcePath = pinnedSource.path;
-    } else if (contentType.includes('multipart/form-data')) {
-      const rawRemoteOutput = decodeRemoteOutputPathHeader(getHeaderString(req, 'x-irr-remote-output-path'));
-      remoteOutputPath = await validateOptionalWritePath(ctx.pathGuard, rawRemoteOutput);
-      const parsed = await parseMultipartCopyTagGroup(req, ctx, signal);
-      cleanupSource = parsed.source.cleanup;
-      cleanupTarget = parsed.target.cleanup;
-
-      tagGroup = parsed.tagGroup;
-      sourcePath = parsed.source.path;
-      targetPath = parsed.target.path;
-    } else {
-      throw new HttpRouteError(400, 'BAD_REQUEST', 'Expected application/json or multipart/form-data');
-    }
-
-    const ok = await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>
-      runMediaOp(signal, () => ctx.executor.copyTagGroup(tagGroup, sourcePath, targetPath, signal)),
-    );
-
-    await sendFileOrDirectWrite(res, ctx, targetPath, remoteOutputPath, startedAtMs, ok, signal);
+    });
   } finally {
     cleanupTimer();
-    await cleanupSource?.().catch(() => {});
-    await cleanupTarget?.().catch(() => {});
   }
 }

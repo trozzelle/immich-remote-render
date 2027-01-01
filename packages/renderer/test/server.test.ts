@@ -606,13 +606,20 @@ describe('renderer HTTP server', () => {
     });
     // Wait past 80ms timeout while getVideoFrame is still pending
     await new Promise((r) => setTimeout(r, 130));
-    // Semaphore slot must STILL be held while executor is pending -> 503 BUSY
+    // Semaphore slot must STILL be held while executor is pending -> 503 BUSY BEFORE staging any upload!
+    const scratchBeforeBusy = await fs.readdir(scratchDir);
     const busyWhilePending = await fetch(`${base}/v1/video/frame`, {
       method: 'POST',
-      headers: { ...authHeaders, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ remotePath: path.join(readRoot, 'video.mp4'), options: {} }),
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/octet-stream',
+        'X-IRR-Filename': 'rejected-upload.mp4',
+        'X-IRR-Options': encodeOptionsHeader({}),
+      },
+      body: Buffer.from('must-not-be-staged'),
     });
     expect(busyWhilePending.status).toBe(503);
+    expect(await fs.readdir(scratchDir)).toEqual(scratchBeforeBusy);
 
     releaseSlowFrame?.();
     const slowFrameRes = await slowFramePromise;
@@ -669,6 +676,7 @@ describe('renderer HTTP server', () => {
       }),
     });
     expect(recoveryRes.status).toBe(200);
+    await recoveryRes.arrayBuffer();
 
     // 6c. Shared-mount read pinning resists post-validation symlink swap outside allowedRoots
     const swapTarget = path.join(readRoot, 'swap-race.mp4');
@@ -692,36 +700,50 @@ describe('renderer HTTP server', () => {
       }),
     });
     expect(pinnedReadRes.status).toBe(200);
+    await pinnedReadRes.arrayBuffer();
     expect(observedInputContent).toBe('ORIGINAL-SAFE-MEDIA');
+    // Wait briefly for post-response temp cleanup & semaphore release under maxQueuedJobs: 0
+    await new Promise((r) => setTimeout(r, 10));
 
-    // 6d. /v1/video/frame rejects multi-frame options and injects -frames:v 1 when omitted
-    const multiFrameRes = await fetch(`${base}/v1/video/frame`, {
-      method: 'POST',
-      headers: { ...authHeaders, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        remotePath: path.join(readRoot, 'video.mp4'),
-        options: { inputOptions: [], outputOptions: ['-vframes 5'] },
-      }),
-    });
-    expect(multiFrameRes.status).toBe(400);
+    // 6d. /v1/video/frame rejects multi-frame options (combined and split) and injects -frames:v 1
+    //     even when audio frame limits (-frames:a 1) are present.
+    for (const badOpts of [['-vframes 5'], ['-vframes', '5'], ['-frames:v', '2'], ['-frames:a', '2']]) {
+      const multiFrameRes = await fetch(`${base}/v1/video/frame`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          remotePath: path.join(readRoot, 'video.mp4'),
+          options: { inputOptions: [], outputOptions: badOpts },
+        }),
+      });
+      expect(multiFrameRes.status).toBe(400);
+      await multiFrameRes.text();
+    }
 
-    let capturedFrameOpts: Record<string, unknown> | undefined;
-    (executor.getVideoFrame as ReturnType<typeof vi.fn>).mockImplementationOnce(
-      async (_inPath: string, opts: Record<string, unknown>) => {
-        capturedFrameOpts = opts;
-        return Buffer.from('single-frame');
-      },
-    );
-    const defaultFrameRes = await fetch(`${base}/v1/video/frame`, {
-      method: 'POST',
-      headers: { ...authHeaders, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        remotePath: path.join(readRoot, 'video.mp4'),
-        options: { inputOptions: [], outputOptions: ['-f image2pipe'] },
-      }),
-    });
-    expect(defaultFrameRes.status).toBe(200);
-    expect(capturedFrameOpts?.outputOptions).toEqual(['-f image2pipe', '-frames:v 1']);
+    for (const audioOnlyOpts of [
+      ['-f image2pipe'],
+      ['-f image2pipe', '-frames:a 1'],
+      ['-f', 'image2pipe', '-frames:a', '1'],
+    ]) {
+      let capturedFrameOpts: Record<string, unknown> | undefined;
+      (executor.getVideoFrame as ReturnType<typeof vi.fn>).mockImplementationOnce(
+        async (_inPath: string, opts: Record<string, unknown>) => {
+          capturedFrameOpts = opts;
+          return Buffer.from('single-frame');
+        },
+      );
+      const defaultFrameRes = await fetch(`${base}/v1/video/frame`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          remotePath: path.join(readRoot, 'video.mp4'),
+          options: { inputOptions: [], outputOptions: audioOnlyOpts },
+        }),
+      });
+      expect(defaultFrameRes.status).toBe(200);
+      await defaultFrameRes.arrayBuffer();
+      expect(capturedFrameOpts?.outputOptions).toEqual([...audioOnlyOpts, '-frames:v 1']);
+    }
 
     // 7. sendRouteError redacts secrets in remotePath
     const redactedErrRes = await fetch(`${base}/v1/video/probe`, {

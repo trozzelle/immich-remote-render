@@ -20,20 +20,27 @@ export async function handleMetadataReadTags(
   ctx: RouteContext,
 ): Promise<void> {
   const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.videoTimeoutMs);
-  let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, ReadTagsOptionsSchema, { optionalOptions: true, signal });
-    cleanupInput = input.cleanup;
+    await runWithSemaphore(ctx.semaphores.metadata, signal, async () => {
+      let cleanupInput: (() => Promise<void>) | undefined;
+      try {
+        const input = await resolveSingleInput(req, ctx, ReadTagsOptionsSchema, { optionalOptions: true, signal });
+        cleanupInput = input.cleanup;
 
-    const tags = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
-      runMediaOp(signal, () => ctx.executor.readTags(input.inputPath, signal)),
-    );
+        const tags = await runMediaOp(signal, () => ctx.executor.readTags(input.inputPath, signal));
 
-    sendJson(res, 200, encodeWireValue(tags));
+        const doneInput = cleanupInput;
+        cleanupInput = undefined;
+        await doneInput?.().catch(() => {});
+
+        sendJson(res, 200, encodeWireValue(tags));
+      } finally {
+        await cleanupInput?.().catch(() => {});
+      }
+    });
   } finally {
     cleanupTimer();
-    await cleanupInput?.().catch(() => {});
   }
 }
 
@@ -43,19 +50,28 @@ export async function handleMetadataExtractBinaryTag(
   ctx: RouteContext,
 ): Promise<void> {
   const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
-  let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, ExtractBinaryTagOptionsSchema, { signal });
-    cleanupInput = input.cleanup;
+    await runWithSemaphore(ctx.semaphores.metadata, signal, async () => {
+      let cleanupInput: (() => Promise<void>) | undefined;
+      try {
+        const input = await resolveSingleInput(req, ctx, ExtractBinaryTagOptionsSchema, { signal });
+        cleanupInput = input.cleanup;
 
-    const binary = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
-      runMediaOp(signal, () => ctx.executor.extractBinaryTag(input.inputPath, input.options.tagName, signal)),
-    );
+        const binary = await runMediaOp(signal, () =>
+          ctx.executor.extractBinaryTag(input.inputPath, input.options.tagName, signal),
+        );
 
-    sendBinaryBuffer(res, ctx, binary);
+        const doneInput = cleanupInput;
+        cleanupInput = undefined;
+        await doneInput?.().catch(() => {});
+
+        sendBinaryBuffer(res, ctx, binary);
+      } finally {
+        await cleanupInput?.().catch(() => {});
+      }
+    });
   } finally {
     cleanupTimer();
-    await cleanupInput?.().catch(() => {});
   }
 }

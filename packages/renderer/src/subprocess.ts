@@ -4,7 +4,9 @@ import { Writable } from 'node:stream';
 import { PayloadTooLargeError } from './temp-files.js';
 
 export const DEFAULT_KILL_GRACE_MS = 3_000;
-export const DEFAULT_MAX_VIDEO_FRAME_BYTES = 32 * 1024 * 1024;
+// Uncompressed 4K RGB48 PNG (~48 MiB) and 8K RGB48 PNG (~190 MiB) must succeed while
+// still capping runaway multi-frame streams well below container OOM thresholds.
+export const DEFAULT_MAX_VIDEO_FRAME_BYTES = 256 * 1024 * 1024;
 
 export interface CancellableChildProcessOptions {
   signal?: AbortSignal;

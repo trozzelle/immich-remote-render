@@ -27,7 +27,7 @@ export async function handleMetadataReadTags(
     cleanupInput = input.cleanup;
 
     const tags = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
-      runMediaOp(signal, () => ctx.executor.readTags(input.inputPath)),
+      runMediaOp(signal, () => ctx.executor.readTags(input.inputPath, signal)),
     );
 
     sendJson(res, 200, encodeWireValue(tags));
@@ -50,7 +50,7 @@ export async function handleMetadataExtractBinaryTag(
     cleanupInput = input.cleanup;
 
     const binary = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
-      runMediaOp(signal, () => ctx.executor.extractBinaryTag(input.inputPath, input.options.tagName)),
+      runMediaOp(signal, () => ctx.executor.extractBinaryTag(input.inputPath, input.options.tagName, signal)),
     );
 
     sendBinaryBuffer(res, ctx, binary);

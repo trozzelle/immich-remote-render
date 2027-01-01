@@ -49,7 +49,7 @@ export async function handleVideoTranscode(req: IncomingMessage, res: ServerResp
     cleanupOutput = outHandle.cleanup;
 
     await runWithSemaphore(ctx.semaphores.video, signal, () =>
-      runMediaOp(signal, () => ctx.executor.transcode(input.inputPath, outHandle.path, input.options)),
+      runMediaOp(signal, () => ctx.executor.transcode(input.inputPath, outHandle.path, input.options, signal)),
     );
 
     await sendFileOrDirectWrite(res, ctx, outHandle.path, input.remoteOutputPath, startedAtMs, undefined, signal);
@@ -71,7 +71,7 @@ export async function handleVideoFrame(req: IncomingMessage, res: ServerResponse
     assertSafeFfmpegOptions(input.options.inputOptions ?? [], input.options.outputOptions ?? []);
 
     const frameBuffer = await runWithSemaphore(ctx.semaphores.video, signal, () =>
-      runMediaOp(signal, () => ctx.executor.getVideoFrame(input.inputPath, input.options)),
+      runMediaOp(signal, () => ctx.executor.getVideoFrame(input.inputPath, input.options, signal)),
     );
 
     sendBinaryBuffer(res, ctx, frameBuffer);
@@ -90,7 +90,7 @@ export async function handleVideoProbe(req: IncomingMessage, res: ServerResponse
     cleanupInput = input.cleanup;
 
     const info = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
-      runMediaOp(signal, () => ctx.executor.probe(input.inputPath, input.options)),
+      runMediaOp(signal, () => ctx.executor.probe(input.inputPath, input.options, signal)),
     );
 
     sendJson(res, 200, info);
@@ -113,7 +113,7 @@ export async function handleVideoProbePackets(
     cleanupInput = input.cleanup;
 
     const packets = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
-      runMediaOp(signal, () => ctx.executor.probePackets(input.inputPath, input.options)),
+      runMediaOp(signal, () => ctx.executor.probePackets(input.inputPath, input.options, signal)),
     );
 
     sendJson(res, 200, packets);

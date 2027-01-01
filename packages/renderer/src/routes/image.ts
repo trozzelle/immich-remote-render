@@ -38,7 +38,7 @@ export async function handleImageSessionCreate(
     const bitmap = await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>
       runMediaOp(
         signal,
-        () => ctx.executor.decodeImage(input.inputPath, input.options),
+        () => ctx.executor.decodeImage(input.inputPath, input.options, signal),
         (lateBmp) => lateBmp.close(),
       ),
     );
@@ -91,7 +91,7 @@ export async function handleImageSessionThumbnail(
     cleanupOutput = outHandle.cleanup;
 
     await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>
-      runMediaOp(signal, () => ctx.executor.generateThumbnail(bitmap, body.options, outHandle.path)),
+      runMediaOp(signal, () => ctx.executor.generateThumbnail(bitmap, body.options, outHandle.path, signal)),
     );
 
     await sendFileOrDirectWrite(res, ctx, outHandle.path, remoteOutputPath, startedAtMs, undefined, signal);
@@ -120,7 +120,7 @@ export async function handleImageSessionThumbhash(
     const bitmap = lease.bitmap;
 
     const hashBuffer = await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>
-      runMediaOp(signal, () => ctx.executor.generateThumbhash(bitmap, options)),
+      runMediaOp(signal, () => ctx.executor.generateThumbhash(bitmap, options, signal)),
     );
 
     sendBinaryBuffer(res, ctx, hashBuffer);
@@ -145,7 +145,7 @@ export async function handleImageMetadata(req: IncomingMessage, res: ServerRespo
     cleanupInput = input.cleanup;
 
     const dims = await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>
-      runMediaOp(signal, () => ctx.executor.getImageMetadata(input.inputPath)),
+      runMediaOp(signal, () => ctx.executor.getImageMetadata(input.inputPath, signal)),
     );
 
     sendJson(res, 200, dims);

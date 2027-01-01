@@ -8,6 +8,7 @@ import type { MediaExecutor } from '../src/executor.js';
 import { createImmichRuntimeExecutor } from '../src/immich-adapter.js';
 import { StructuredLogger } from '../src/logger.js';
 import { createRendererServer } from '../src/server.js';
+import { runCancellableChildProcess } from '../src/subprocess.js';
 import { TempFileManager } from '../src/temp-files.js';
 
 class FakeExifDateTime {
@@ -618,6 +619,56 @@ describe('renderer HTTP server', () => {
     expect(slowFrameRes.status).toBe(504);
     expect(sawFileExistAfterTimeout).toBe(true);
     expect(await fs.readdir(scratchDir)).toEqual([]);
+
+    // 6b. Hung video transcode subprocess is forcibly killed via route signal, freeing the slot for subsequent jobs
+    let hungChildPid = 0;
+    (executor.transcode as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      async (inPath: string, _outPath: string, _opts: unknown, signal?: AbortSignal) => {
+        const res = await runCancellableChildProcess(
+          process.execPath,
+          ['-e', 'process.on("SIGTERM", () => {}); console.log(process.pid); setInterval(() => {}, 1000);'],
+          {
+            signal,
+            killGraceMs: 40,
+            onStdoutChunk: (chunk) => {
+              const p = Number.parseInt(chunk.trim(), 10);
+              if (Number.isFinite(p) && p > 0) hungChildPid = p;
+            },
+          },
+        );
+        // Input file must remain accessible until child exit
+        await fs.access(inPath);
+        if (res.aborted) {
+          throw Object.assign(new Error('transcode aborted'), { name: 'AbortError' });
+        }
+      },
+    );
+
+    const hungRes = await fetch(`${base}/v1/video/transcode`, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/octet-stream',
+        'X-IRR-Filename': 'hung.mp4',
+        'X-IRR-Options': encodeOptionsHeader({ inputOptions: [], outputOptions: [] }),
+      },
+      body: Buffer.from('hung-bytes'),
+    });
+    expect(hungRes.status).toBe(504);
+    expect(hungChildPid).toBeGreaterThan(0);
+    expect(() => process.kill(hungChildPid, 0)).toThrow();
+    expect(await fs.readdir(scratchDir)).toEqual([]);
+
+    // Video concurrency slot is now free and accepts a subsequent transcode cleanly
+    const recoveryRes = await fetch(`${base}/v1/video/transcode`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'video.mp4'),
+        options: { inputOptions: [], outputOptions: [] },
+      }),
+    });
+    expect(recoveryRes.status).toBe(200);
 
     // 7. sendRouteError redacts secrets in remotePath
     const redactedErrRes = await fetch(`${base}/v1/video/probe`, {

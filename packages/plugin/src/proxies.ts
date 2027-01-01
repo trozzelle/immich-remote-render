@@ -632,7 +632,20 @@ export function patchStorageCore(StorageCoreClass: AnyConstructor, runtime: Plug
       }
     }
 
-    const resolveActive = (): VideoInterfacesShape => {
+    const createOfflineDriProxy = (baseDri: string[]): string[] => {
+      const seed = baseDri.length > 0 ? [...baseDri] : ['renderD128'];
+      return new Proxy(seed, {
+        get(target, prop, receiver) {
+          if (prop === 'includes') {
+            return (value: unknown) =>
+              typeof value === 'string' && /^renderD\d+$/.test(value) ? true : target.includes(value as string);
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    };
+
+    const resolveActive = (): { interfaces: VideoInterfacesShape; isProxy: boolean } => {
       const videoPolicy = runtime.policyGate.getPolicy('video');
       if (videoPolicy !== 'local') {
         const caps =
@@ -640,25 +653,21 @@ export function patchStorageCore(StorageCoreClass: AnyConstructor, runtime: Plug
             ? runtime.health.getCapabilities() ?? runtime.health.getLastKnownCapabilities()
             : runtime.health.getCapabilities();
         if (caps) {
-          return caps.videoInterfaces;
+          return { interfaces: caps.videoInterfaces, isProxy: false };
         }
-        // Under wait policy on a cold GPU-less host before the first renderer responds,
-        // expose a placeholder list that defaults to renderD128 and matches any explicit renderD<N>
-        // so Immich's VAAPI/QSV command builder reaches our patched transcode() wait gate.
-        if (videoPolicy === 'wait' && localFallback.dri.length === 0) {
-          const placeholderDri = new Proxy(['renderD128'], {
-            get(target, prop, receiver) {
-              if (prop === 'includes') {
-                return (value: unknown) =>
-                  typeof value === 'string' && /^renderD\d+$/.test(value) ? true : target.includes(value as string);
-              }
-              return Reflect.get(target, prop, receiver);
-            },
-          });
-          return { dri: placeholderDri, mali: false };
-        }
+        // When no remote renderer is currently healthy under wait or fallback, expose a proxy
+        // seeded with local DRI devices (or ['renderD128'] on GPU-less hosts) whose .includes()
+        // matches any explicit renderD<N>. This prevents Immich's VAAPI/QSV pre-check from
+        // throwing before entering its transcode() try/catch fallback block (and our wait gate).
+        return {
+          interfaces: {
+            dri: createOfflineDriProxy(localFallback.dri),
+            mali: localFallback.mali,
+          },
+          isProxy: true,
+        };
       }
-      return localFallback;
+      return { interfaces: localFallback, isProxy: false };
     };
 
     const dynamicInterfaces = {} as VideoInterfacesShape;
@@ -667,16 +676,15 @@ export function patchStorageCore(StorageCoreClass: AnyConstructor, runtime: Plug
         enumerable: true,
         configurable: true,
         get() {
-          const activeDri = resolveActive().dri;
-          // Preserve placeholder proxy behavior when cold-starting under wait; clone concrete arrays.
-          return activeDri.includes('renderD129') && activeDri.length === 1 ? activeDri : [...activeDri];
+          const active = resolveActive();
+          return active.isProxy ? active.interfaces.dri : [...active.interfaces.dri];
         },
       },
       mali: {
         enumerable: true,
         configurable: true,
         get() {
-          return Boolean(resolveActive().mali);
+          return Boolean(resolveActive().interfaces.mali);
         },
       },
     });

@@ -38,7 +38,7 @@ export async function handleExifEmbeddedImages(
     cleanupInput = input.cleanup;
 
     const images = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
-      runMediaOp(signal, () => ctx.executor.getEmbeddedImages(input.inputPath, input.options)),
+      runMediaOp(signal, () => ctx.executor.getEmbeddedImages(input.inputPath, input.options, signal)),
     );
 
     sendJson(res, 200, encodeWireValue(images));
@@ -71,7 +71,7 @@ export async function handleExifWrite(req: IncomingMessage, res: ServerResponse,
 
     const decodedTags = decodeWireValue(input.options.tags) as Record<string, unknown>;
     const ok = await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>
-      runMediaOp(signal, () => ctx.executor.writeExif(decodedTags, targetPath)),
+      runMediaOp(signal, () => ctx.executor.writeExif(decodedTags, targetPath, signal)),
     );
 
     await sendFileOrDirectWrite(res, ctx, targetPath, input.remoteOutputPath, startedAtMs, ok, signal);
@@ -328,7 +328,7 @@ export async function handleExifCopyTagGroup(
     }
 
     const ok = await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>
-      runMediaOp(signal, () => ctx.executor.copyTagGroup(tagGroup, sourcePath, targetPath)),
+      runMediaOp(signal, () => ctx.executor.copyTagGroup(tagGroup, sourcePath, targetPath, signal)),
     );
 
     await sendFileOrDirectWrite(res, ctx, targetPath, remoteOutputPath, startedAtMs, ok, signal);

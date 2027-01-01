@@ -393,7 +393,12 @@ describe('end-to-end plugin <-> renderer integration', () => {
     await media.transcode(sharedIn, sharedOut, { inputOptions: [], outputOptions: [], twoPass: false } as never);
     expect((await fs.readFile(sharedOut)).toString()).toBe('ENC:shared-video');
     // Executor received the exact canonical shared input path directly (zero upload copy)
-    expect(executor.transcode).toHaveBeenCalledWith(await fs.realpath(sharedIn), expect.any(String), expect.anything());
+    expect(executor.transcode).toHaveBeenCalledWith(
+      await fs.realpath(sharedIn),
+      expect.any(String),
+      expect.anything(),
+      expect.any(AbortSignal),
+    );
 
     // Mapped path missing on renderer -> 409 PATH_NOT_ACCESSIBLE -> automatic HTTP streaming retry succeeds!
     const unmountedIn = path.join(localOnlyDir, 'missing-on-mount.mp4');

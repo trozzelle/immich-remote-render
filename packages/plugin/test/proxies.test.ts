@@ -71,10 +71,60 @@ describe('PluginRuntime and StorageCore proxies', () => {
     expect(interfaces.dri).toEqual(['/dev/dri/renderD128']);
     expect(interfaces.mali).toBe(true);
 
-    // Renderer trips unhealthy -> reverts to local fallback.
+    // Renderer trips unhealthy -> reverts to local fallback while still matching explicit renderD<N>.
     runtime.health.markFailure('http://r1:3004', true);
     expect(interfaces.dri).toEqual(['/dev/dri/local']);
+    expect(interfaces.dri.includes('renderD129')).toBe(true);
     expect(interfaces.mali).toBe(false);
+  });
+
+  it('exposes renderD128 and matches explicit renderD<N> on GPU-less hosts when renderer is offline under fallback or wait, but stays empty under local', async () => {
+    for (const policy of ['fallback', 'wait'] as const) {
+      const config = loadPluginConfig({
+        IMMICH_REMOTE_RENDER_URLS: 'http://r1:3004',
+        IMMICH_REMOTE_RENDER_POLICY_VIDEO: policy,
+        IMMICH_REMOTE_RENDER_HEALTH_TIMEOUT_MS: '200',
+      });
+      const runtime = new PluginRuntime({ config, logger: silentLogger });
+      vi.spyOn(runtime.health, 'whenInitialProbeReady').mockResolvedValue(undefined);
+
+      class GpulessStorageCore {
+        async getVideoInterfaces() {
+          return { dri: [] as string[], mali: false };
+        }
+      }
+
+      expect(patchStorageCore(GpulessStorageCore, runtime)).toBe(true);
+      const interfaces = await new GpulessStorageCore().getVideoInterfaces();
+
+      // Cold start offline: allows Immich VAAPI/QSV pre-check to reach patched transcode() gate
+      expect(interfaces.dri).toEqual(['renderD128']);
+      expect(interfaces.dri.includes('renderD128')).toBe(true);
+      expect(interfaces.dri.includes('renderD129')).toBe(true);
+      expect(interfaces.mali).toBe(false);
+      runtime.stop();
+    }
+
+    // Local policy must NOT advertise synthetic DRI devices on a GPU-less host
+    const localConfig = loadPluginConfig({
+      IMMICH_REMOTE_RENDER_URLS: 'http://r1:3004',
+      IMMICH_REMOTE_RENDER_POLICY_VIDEO: 'local',
+      IMMICH_REMOTE_RENDER_HEALTH_TIMEOUT_MS: '200',
+    });
+    const localRuntime = new PluginRuntime({ config: localConfig, logger: silentLogger });
+    vi.spyOn(localRuntime.health, 'whenInitialProbeReady').mockResolvedValue(undefined);
+
+    class LocalGpulessStorageCore {
+      async getVideoInterfaces() {
+        return { dri: [] as string[], mali: false };
+      }
+    }
+
+    expect(patchStorageCore(LocalGpulessStorageCore, localRuntime)).toBe(true);
+    const localInterfaces = await new LocalGpulessStorageCore().getVideoInterfaces();
+    expect(localInterfaces.dri).toEqual([]);
+    expect(localInterfaces.dri.includes('renderD128')).toBe(false);
+    localRuntime.stop();
   });
 
   it('deduplicates concurrent resolveExifConstructors() calls onto one in-flight promise', async () => {

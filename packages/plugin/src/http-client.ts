@@ -196,28 +196,97 @@ async function parseHttpError(res: http.IncomingMessage, urlPath: string): Promi
   return new RendererUnavailableError(msg, { immediateBreaker: false });
 }
 
-const LOCAL_FS_ERROR_CODES = new Set([
-  'EACCES',
-  'EPERM',
-  'ENOSPC',
-  'EROFS',
-  'EDQUOT',
-  'EISDIR',
-  'ENOTDIR',
-  'ENOENT',
-  'ENAMETOOLONG',
-  'EXDEV',
-]);
+function wrapLocalOutputError(err: unknown, targetLabel: string): MediaExecutionError {
+  if (isMediaExecutionError(err)) {
+    return err;
+  }
+  const errno = err as NodeJS.ErrnoException | undefined;
+  const code = typeof errno?.code === 'string' && errno.code.length > 0 ? errno.code : 'WRITE_ERROR';
+  const detail = redactText(errno?.message ?? String(err));
+  return new MediaExecutionError(
+    `Local output write failed (${code}) for ${redactText(targetLabel)}: ${detail}`,
+    { code: `LOCAL_OUTPUT_${code}`, cause: err },
+  );
+}
 
-function maybeWrapLocalFsError(err: unknown, outputPath: string): unknown {
-  const code = (err as NodeJS.ErrnoException | undefined)?.code;
-  if (typeof code === 'string' && LOCAL_FS_ERROR_CODES.has(code)) {
-    return new MediaExecutionError(
-      `Local output write failed (${code}) for ${redactText(outputPath)}`,
-      { code: `LOCAL_FS_${code}`, cause: err },
+async function pipeResponseToWritable(
+  res: http.IncomingMessage,
+  dest: Writable,
+  signal: AbortSignal,
+  targetLabel: string,
+): Promise<void> {
+  if (signal.aborted) {
+    res.resume();
+    throw signal.reason ?? Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+  }
+  if (res.errored) {
+    throw res.errored;
+  }
+  if (res.destroyed && !res.complete && !res.readableEnded) {
+    throw new RendererUnavailableError('Renderer response closed prematurely', { immediateBreaker: false });
+  }
+  if (dest.errored || dest.destroyed || dest.writableEnded) {
+    res.resume();
+    throw wrapLocalOutputError(
+      dest.errored ?? new Error('Destination stream is closed or not writable'),
+      targetLabel,
     );
   }
-  return err;
+
+  let sourceError: unknown = null;
+  let sourceEndedEarly = false;
+  let destError: unknown = null;
+  let destClosedEarly = false;
+
+  const onResError = (err: unknown) => {
+    if (!destError && !destClosedEarly && !sourceError) {
+      sourceError = err;
+    }
+  };
+  const onResAborted = () => {
+    if (!destError && !destClosedEarly) {
+      sourceEndedEarly = true;
+    }
+  };
+  const onResClose = () => {
+    if (!res.complete && !res.readableEnded && !destError && !destClosedEarly) {
+      sourceEndedEarly = true;
+    }
+  };
+  const onDestError = (err: unknown) => {
+    if (!sourceError && !sourceEndedEarly && !signal.aborted && !destError) {
+      destError = err;
+    }
+  };
+  const onDestClose = () => {
+    if (!dest.writableFinished && !sourceError && !sourceEndedEarly && !signal.aborted) {
+      destClosedEarly = true;
+    }
+  };
+
+  res.on('error', onResError);
+  res.on('aborted', onResAborted);
+  res.on('close', onResClose);
+  dest.on('error', onDestError);
+  dest.on('close', onDestClose);
+
+  try {
+    await pipeline(res, dest, { signal });
+  } catch (err) {
+    if (signal.aborted) {
+      throw err;
+    }
+    if (destError !== null || destClosedEarly) {
+      throw wrapLocalOutputError(destError ?? err, targetLabel);
+    }
+    throw err;
+  } finally {
+    res.removeListener('error', onResError);
+    res.removeListener('aborted', onResAborted);
+    res.removeListener('close', onResClose);
+    dest.removeListener('error', onDestError);
+    dest.removeListener('close', onDestClose);
+  }
 }
 
 async function writeResponseAtomically(
@@ -232,15 +301,30 @@ async function writeResponseAtomically(
     await fs.mkdir(dir, { recursive: true });
   } catch (err) {
     res.resume();
-    throw maybeWrapLocalFsError(err, outputPath);
+    throw wrapLocalOutputError(err, outputPath);
+  }
+  let ws: fsSync.WriteStream;
+  try {
+    ws = fsSync.createWriteStream(tmpPath);
+  } catch (err) {
+    res.resume();
+    throw wrapLocalOutputError(err, outputPath);
   }
   try {
-    const ws = fsSync.createWriteStream(tmpPath);
-    await pipeline(res, ws, { signal });
+    await pipeResponseToWritable(res, ws, signal, outputPath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+  if (signal.aborted) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    throw signal.reason ?? Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+  }
+  try {
     await fs.rename(tmpPath, outputPath);
   } catch (err) {
     await fs.rm(tmpPath, { force: true }).catch(() => {});
-    throw maybeWrapLocalFsError(err, outputPath);
+    throw wrapLocalOutputError(err, outputPath);
   }
 }
 
@@ -256,9 +340,9 @@ async function pipeReadableIntoRequest(
       signal.removeEventListener('abort', onAbort);
       readable.removeListener('data', onData);
       readable.removeListener('end', onEnd);
-      readable.removeListener('error', onError);
+      readable.removeListener('error', onReadableError);
       req.removeListener('drain', onDrain);
-      req.removeListener('error', onError);
+      req.removeListener('error', onReqError);
       req.removeListener('close', onClose);
     };
 
@@ -299,7 +383,17 @@ async function pipeReadableIntoRequest(
       resolve();
     };
 
-    const onError = (err: Error) => {
+    const onReadableError = (err: Error) => {
+      const code = (err as NodeJS.ErrnoException).code ?? 'READ_ERROR';
+      fail(
+        new MediaExecutionError(`Local input read failed (${code}): ${redactText(err.message)}`, {
+          code: `LOCAL_INPUT_${code}`,
+          cause: err,
+        }),
+      );
+    };
+
+    const onReqError = (err: Error) => {
       fail(err);
     };
 
@@ -317,9 +411,9 @@ async function pipeReadableIntoRequest(
     signal.addEventListener('abort', onAbort, { once: true });
     readable.on('data', onData);
     readable.on('end', onEnd);
-    readable.on('error', onError);
+    readable.on('error', onReadableError);
     req.on('drain', onDrain);
-    req.on('error', onError);
+    req.on('error', onReqError);
     req.on('close', onClose);
   });
 }
@@ -437,8 +531,8 @@ export class RendererHttpClient {
           })
           .catch((err) => {
             if (!responseReceived) {
-              req.destroy();
               finishReject(err);
+              req.destroy();
             }
           });
       } else {
@@ -629,7 +723,7 @@ export class RendererHttpClient {
       await writeResponseAtomically(res, output, combinedSignal);
       return;
     }
-    await pipeline(res, output, { signal: combinedSignal });
+    await pipeResponseToWritable(res, output, combinedSignal, urlPath);
   }
 
   private async handleExifWriteResponse(

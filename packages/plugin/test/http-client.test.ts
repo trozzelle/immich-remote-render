@@ -1,11 +1,14 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { isRendererUnavailableError } from '@immich-remote-render/protocol';
+import { Writable } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { isMediaExecutionError, isRendererUnavailableError } from '@immich-remote-render/protocol';
 import { RendererHttpClient } from '../src/http-client.js';
+import { PolicyGate } from '../src/policy.js';
 
 describe('RendererHttpClient hardening', () => {
   const servers: http.Server[] = [];
@@ -148,5 +151,210 @@ describe('RendererHttpClient hardening', () => {
     resultHeader = 'true';
     expect(await client.writeExif(baseUrl, targetPath, { tags: { Make: 'Test' } })).toBe(true);
     expect(await client.copyTagGroup(baseUrl, sourcePath, targetPath, { tagGroup: 'exif' })).toBe(true);
+  });
+
+  it('classifies file and writable-stream output failures (e.g. EFBIG) as MediaExecutionError without tripping breaker or retrying under wait', async () => {
+    const dir = await makeTmpDir();
+    const inputPath = path.join(dir, 'in.mp4');
+    await fs.writeFile(inputPath, Buffer.from('input-video'));
+
+    let requestCount = 0;
+    const baseUrl = await startServer((req, res) => {
+      requestCount += 1;
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(Buffer.alloc(64 * 1024, 0x42));
+      });
+    });
+
+    const client = new RendererHttpClient({
+      videoTimeoutMs: 5000,
+      requestTimeoutMs: 5000,
+      pathMappings: [],
+      writeDirect: false,
+    });
+
+    const markFailure = vi.fn();
+    const markSuccess = vi.fn();
+    const gate = new PolicyGate({
+      policies: { video: 'wait', thumbnail: 'fallback', metadata: 'fallback' },
+      waitTimeoutMs: 5000,
+      shutdownSignal: new AbortController().signal,
+      health: {
+        getHealthyRenderers: () => [baseUrl],
+        markFailure,
+        markSuccess,
+        waitForHealthy: vi.fn(),
+      },
+    });
+
+    // 1. File write stream failing with EFBIG (not in any hardcoded allowlist)
+    const createWriteStreamSpy = vi.spyOn(fsSync, 'createWriteStream').mockImplementation(() => {
+      const fakeFsStream = new Writable({
+        write(_chunk, _enc, cb) {
+          cb(Object.assign(new Error('file too large'), { code: 'EFBIG' }));
+        },
+      });
+      return fakeFsStream as unknown as fsSync.WriteStream;
+    });
+
+    try {
+      const fileOut = path.join(dir, 'out.mp4');
+      const fileErr = await gate
+        .execute(
+          'video',
+          (url, signal) =>
+            client.transcode(
+              url,
+              inputPath,
+              fileOut,
+              { inputOptions: [], outputOptions: [], twoPass: false, progress: { frameCount: 0, percentInterval: 10 } },
+              signal,
+            ),
+          async () => {
+            throw new Error('local should not run');
+          },
+        )
+        .catch((e: unknown) => e);
+
+      expect(isMediaExecutionError(fileErr)).toBe(true);
+      expect(isRendererUnavailableError(fileErr)).toBe(false);
+      expect(requestCount).toBe(1);
+      expect(markFailure).not.toHaveBeenCalled();
+    } finally {
+      createWriteStreamSpy.mockRestore();
+    }
+
+    // 2. Caller-provided Writable stream emitting EFBIG
+    const failingWritable = new Writable({
+      write(_chunk, _enc, cb) {
+        cb(Object.assign(new Error('file too large'), { code: 'EFBIG' }));
+      },
+    });
+    const streamErr = await gate
+      .execute(
+        'video',
+        (url, signal) =>
+          client.transcode(
+            url,
+            inputPath,
+            failingWritable,
+            { inputOptions: [], outputOptions: [], twoPass: false, progress: { frameCount: 0, percentInterval: 10 } },
+            signal,
+          ),
+        async () => {
+          throw new Error('local should not run');
+        },
+      )
+      .catch((e: unknown) => e);
+
+    expect(isMediaExecutionError(streamErr)).toBe(true);
+    expect(isRendererUnavailableError(streamErr)).toBe(false);
+    expect(requestCount).toBe(2);
+    expect(markFailure).not.toHaveBeenCalled();
+
+    // 3. Caller-provided Writable stream destroyed early without emitting an explicit error
+    const earlyCloseWritable = new Writable({
+      write(_chunk, _enc, cb) {
+        this.destroy();
+        cb();
+      },
+    });
+    const earlyCloseErr = await gate
+      .execute(
+        'video',
+        (url, signal) =>
+          client.transcode(
+            url,
+            inputPath,
+            earlyCloseWritable,
+            { inputOptions: [], outputOptions: [], twoPass: false, progress: { frameCount: 0, percentInterval: 10 } },
+            signal,
+          ),
+        async () => {
+          throw new Error('local should not run');
+        },
+      )
+      .catch((e: unknown) => e);
+
+    expect(isMediaExecutionError(earlyCloseErr)).toBe(true);
+    expect(isRendererUnavailableError(earlyCloseErr)).toBe(false);
+    expect(requestCount).toBe(3);
+    expect(markFailure).not.toHaveBeenCalled();
+
+    // 4. Real fs.rename failure (target path is an existing directory)
+    const dirCollisionTarget = path.join(dir, 'existing-dir');
+    await fs.mkdir(dirCollisionTarget);
+    await fs.writeFile(path.join(dirCollisionTarget, 'keep'), 'x');
+    const renameErr = await client
+      .transcode(baseUrl, inputPath, dirCollisionTarget, {
+        inputOptions: [],
+        outputOptions: [],
+        twoPass: false,
+        progress: { frameCount: 0, percentInterval: 10 },
+      })
+      .catch((e: unknown) => e);
+    expect(isMediaExecutionError(renameErr)).toBe(true);
+    expect(isRendererUnavailableError(renameErr)).toBe(false);
+  });
+
+  it('preserves RendererUnavailableError on truncated/dropped transport responses for both file and stream outputs', async () => {
+    const dir = await makeTmpDir();
+    const inputPath = path.join(dir, 'in.mp4');
+    await fs.writeFile(inputPath, Buffer.from('input-video'));
+
+    const baseUrl = await startServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': '65536',
+        });
+        res.write(Buffer.from('partial-payload'));
+        setTimeout(() => {
+          res.socket?.destroy();
+        }, 15);
+      });
+    });
+
+    const client = new RendererHttpClient({
+      videoTimeoutMs: 5000,
+      requestTimeoutMs: 5000,
+      pathMappings: [],
+      writeDirect: false,
+    });
+
+    const fileOut = path.join(dir, 'truncated.mp4');
+    const fileTransportErr = await client
+      .transcode(baseUrl, inputPath, fileOut, {
+        inputOptions: [],
+        outputOptions: [],
+        twoPass: false,
+        progress: { frameCount: 0, percentInterval: 10 },
+      })
+      .catch((e: unknown) => e);
+
+    expect(isRendererUnavailableError(fileTransportErr)).toBe(true);
+    expect(isMediaExecutionError(fileTransportErr)).toBe(false);
+
+    const chunks: Buffer[] = [];
+    const writableOut = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(Buffer.from(chunk as Uint8Array));
+        cb();
+      },
+    });
+    const streamTransportErr = await client
+      .transcode(baseUrl, inputPath, writableOut, {
+        inputOptions: [],
+        outputOptions: [],
+        twoPass: false,
+        progress: { frameCount: 0, percentInterval: 10 },
+      })
+      .catch((e: unknown) => e);
+
+    expect(isRendererUnavailableError(streamTransportErr)).toBe(true);
+    expect(isMediaExecutionError(streamTransportErr)).toBe(false);
   });
 });

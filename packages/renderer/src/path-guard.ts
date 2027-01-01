@@ -94,10 +94,70 @@ export class PathGuard {
     }
 
     try {
-      const canonicalTarget = await resolveWithExistingAncestor(outputPath);
+      const normalized = path.resolve(outputPath);
+      const parsed = path.parse(normalized);
+      const segments = normalized.slice(parsed.root.length).split(path.sep).filter(Boolean);
+
+      let cursor = parsed.root;
+      let insideWriteRoot = this.allowedWriteRoots.includes(parsed.root);
+
+      for (const segment of segments) {
+        cursor = path.join(cursor, segment);
+        if (!insideWriteRoot) {
+          let realPrefix: string;
+          try {
+            realPrefix = await fs.realpath(cursor);
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === 'ENOENT' || code === 'ENOTDIR') {
+              return { ok: false, status: 403, reason: 'Write path escapes allowed write roots' };
+            }
+            return { ok: false, status: 403, reason: 'Unable to validate write path containment' };
+          }
+          if (this.allowedWriteRoots.includes(realPrefix)) {
+            insideWriteRoot = true;
+          }
+          continue;
+        }
+
+        try {
+          const st = await fs.lstat(cursor);
+          if (st.isSymbolicLink()) {
+            return { ok: false, status: 403, reason: 'Symlinks are not permitted in write target path' };
+          }
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT') {
+            break;
+          }
+          if (code === 'ENOTDIR') {
+            return { ok: false, status: 403, reason: 'Write path ancestor is not a directory' };
+          }
+          return { ok: false, status: 403, reason: 'Unable to validate write path containment' };
+        }
+      }
+
+      if (!insideWriteRoot) {
+        return { ok: false, status: 403, reason: 'Write path escapes allowed write roots' };
+      }
+
+      const canonicalTarget = await resolveWithExistingAncestor(normalized);
       if (!isAnyRoot(canonicalTarget, this.allowedWriteRoots)) {
         return { ok: false, status: 403, reason: 'Write path escapes allowed write roots' };
       }
+
+      try {
+        const targetStat = await fs.lstat(normalized);
+        if (targetStat.isSymbolicLink()) {
+          return { ok: false, status: 403, reason: 'Symlinks are not permitted in write target path' };
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+          return { ok: false, status: 403, reason: 'Unable to validate write path containment' };
+        }
+      }
+
       return { ok: true, path: canonicalTarget };
     } catch {
       return { ok: false, status: 403, reason: 'Unable to validate write path containment' };

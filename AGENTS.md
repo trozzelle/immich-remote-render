@@ -48,7 +48,7 @@ make verify-docker           # run live Immich v4.0.1 parity & startup contract 
 
 1. **Base branch & worktrees:** Base branch is `main`. Develop all features in isolated branches or `git worktree`s (never commit features directly to `main`).
 2. **Conventional Commits:** Use `feat(protocol): ...`, `feat(plugin): ...`, `feat(renderer): ...`, `fix(...): ...`, `test(...): ...`, `docs: ...`, `chore: ...`, `ci: ...`.
-3. **Product-only prose:** Commit messages, PR descriptions, review comments, and committed docs must describe only product behavior and verification — never local filesystem paths, personal hostnames, scratch folders, or AI/agent workflow references. Keep local specs, plans, and working notes untracked under `.superpowers/` excluded via `.git/info/exclude`.
+3. **Product-only prose:** Commit messages, PR descriptions, review comments, and committed docs must describe only product behavior and verification — never local filesystem paths, personal hostnames, scratch folders, or internal workflow references. Keep local working notes excluded via `.git/info/exclude`.
 4. **Two-round PR review & explicit merge gate:**
    - Open PRs along clean contract seams (`protocol` → disjoint `plugin` / `renderer` → integration/Docker).
    - **Round 1 review:** Formal review scoped to the PR diff, posted as a PR review comment. If clean with zero Critical/High findings and no subsequent changes, Round 2 may be skipped.

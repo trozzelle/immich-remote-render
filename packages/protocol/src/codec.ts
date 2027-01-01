@@ -19,6 +19,8 @@ export interface ExifConstructors {
     second: number,
     millisecond?: number,
     rawValue?: string,
+    zone?: string,
+    inferredZone?: boolean,
   ) => unknown;
   BinaryField?: new (bytes: number, rawValue: string) => unknown;
 }
@@ -118,6 +120,8 @@ export function encodeWireValue(value: unknown): unknown {
       second: record.second,
       millisecond: record.millisecond,
       rawValue: record.rawValue,
+      zone: record.zone,
+      inferredZone: record.inferredZone,
     };
   }
 
@@ -188,6 +192,8 @@ export function decodeWireValue(value: unknown, ctors?: ExifConstructors): unkno
             record.second as number,
             record.millisecond as number | undefined,
             record.rawValue as string | undefined,
+            record.zone as string | undefined,
+            record.inferredZone as boolean | undefined,
           );
         }
         return { ...record };

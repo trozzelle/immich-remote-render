@@ -1,8 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Readable } from 'node:stream';
 import busboy from 'busboy';
 import {
   CopyTagGroupOptionsSchema,
   CopyTagGroupPathBodySchema,
+  decodeWireValue,
   EmbeddedImagesOptionsSchema,
   encodeWireValue,
   WriteExifOptionsSchema,
@@ -10,6 +12,7 @@ import {
 import { PayloadTooLargeError, type TempFileHandle } from '../temp-files.js';
 import {
   createRequestAbortController,
+  decodeRemoteOutputPathHeader,
   getHeaderString,
   HttpRouteError,
   readJsonBody,
@@ -27,11 +30,11 @@ export async function handleExifEmbeddedImages(
   res: ServerResponse,
   ctx: RouteContext,
 ): Promise<void> {
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
   let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, EmbeddedImagesOptionsSchema);
+    const input = await resolveSingleInput(req, ctx, EmbeddedImagesOptionsSchema, { signal });
     cleanupInput = input.cleanup;
 
     const images = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
@@ -47,7 +50,7 @@ export async function handleExifEmbeddedImages(
 
 export async function handleExifWrite(req: IncomingMessage, res: ServerResponse, ctx: RouteContext): Promise<void> {
   const startedAtMs = Date.now();
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
   const contentType = (getHeaderString(req, 'content-type') ?? '').toLowerCase();
   const isJsonPathMode = contentType.includes('application/json');
 
@@ -55,7 +58,7 @@ export async function handleExifWrite(req: IncomingMessage, res: ServerResponse,
   let cleanupWork: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, WriteExifOptionsSchema);
+    const input = await resolveSingleInput(req, ctx, WriteExifOptionsSchema, { signal });
     cleanupInput = input.cleanup;
 
     // Never mutate a shared-mount read file in place; work on a temp copy in JSON path mode.
@@ -66,8 +69,9 @@ export async function handleExifWrite(req: IncomingMessage, res: ServerResponse,
       targetPath = workCopy.path;
     }
 
+    const decodedTags = decodeWireValue(input.options.tags) as Record<string, unknown>;
     const ok = await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>
-      runMediaOp(signal, () => ctx.executor.writeExif(input.options.tags, targetPath)),
+      runMediaOp(signal, () => ctx.executor.writeExif(decodedTags, targetPath)),
     );
 
     await sendFileOrDirectWrite(res, ctx, targetPath, input.remoteOutputPath, startedAtMs, ok);
@@ -81,27 +85,58 @@ export async function handleExifWrite(req: IncomingMessage, res: ServerResponse,
 async function parseMultipartCopyTagGroup(
   req: IncomingMessage,
   ctx: RouteContext,
+  signal: AbortSignal,
 ): Promise<{
   tagGroup: string;
   source: TempFileHandle;
   target: TempFileHandle;
 }> {
+  if (signal.aborted) {
+    throw signal.reason ?? new HttpRouteError(499, 'CLIENT_CLOSED', 'Request aborted');
+  }
+
   let sourceHandle: TempFileHandle | undefined;
   let targetHandle: TempFileHandle | undefined;
+  const createdHandles: TempFileHandle[] = [];
   let rawOptions: string | undefined;
   let totalBytes = 0;
   const pendingFileWrites: Array<Promise<void>> = [];
+  const activeStreams = new Set<Readable>();
+
+  let onAbort: (() => void) | undefined;
 
   try {
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      let bb: ReturnType<typeof busboy> | undefined;
+
+      const abortStreams = (err: unknown) => {
+        const destroyErr = err instanceof Error ? err : new Error(String(err));
+        for (const stream of activeStreams) {
+          stream.destroy(destroyErr);
+        }
+        activeStreams.clear();
+        if (bb) {
+          req.unpipe(bb);
+          if (!bb.destroyed) {
+            bb.destroy(destroyErr);
+          }
+        }
+      };
+
       const fail = (err: unknown) => {
         if (settled) return;
         settled = true;
+        abortStreams(err);
         reject(err);
       };
 
-      const bb = busboy({
+      onAbort = () => {
+        fail(signal.reason ?? new HttpRouteError(499, 'CLIENT_CLOSED', 'Request aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      bb = busboy({
         headers: req.headers,
         limits: {
           fileSize: ctx.config.maxUploadBytes,
@@ -117,31 +152,49 @@ async function parseMultipartCopyTagGroup(
       });
 
       bb.on('file', (name, fileStream, info) => {
+        activeStreams.add(fileStream);
+        fileStream.once('close', () => activeStreams.delete(fileStream));
+        fileStream.once('end', () => activeStreams.delete(fileStream));
+        fileStream.once('error', () => activeStreams.delete(fileStream));
+
         if (name !== 'source' && name !== 'target') {
+          fileStream.on('data', (chunk: Buffer) => {
+            totalBytes += chunk.length;
+            if (totalBytes > ctx.config.maxUploadBytes) {
+              fail(new PayloadTooLargeError(ctx.config.maxUploadBytes));
+            }
+          });
           fileStream.resume();
           return;
         }
 
         const p = (async () => {
-          const remaining = Math.max(0, ctx.config.maxUploadBytes - totalBytes);
-          const handle = await ctx.tempFiles.receiveStreamToTemp(fileStream, info.filename, remaining);
-          totalBytes += handle.bytes;
-          ctx.metrics.bytesIn += handle.bytes;
+          const handle = await ctx.tempFiles.receiveStreamToTemp(fileStream, info.filename, {
+            maxBytes: ctx.config.maxUploadBytes,
+            signal,
+            onChunk(chunkBytes) {
+              totalBytes += chunkBytes;
+              ctx.metrics.bytesIn += chunkBytes;
+              if (totalBytes > ctx.config.maxUploadBytes) {
+                const err = new PayloadTooLargeError(ctx.config.maxUploadBytes);
+                fail(err);
+                throw err;
+              }
+            },
+          });
+          createdHandles.push(handle);
 
           if (fileStream.truncated) {
-            await handle.cleanup();
             throw new PayloadTooLargeError(ctx.config.maxUploadBytes);
           }
 
           if (name === 'source') {
             if (sourceHandle) {
-              await handle.cleanup();
               throw new HttpRouteError(400, 'BAD_REQUEST', 'Duplicate source field');
             }
             sourceHandle = handle;
           } else {
             if (targetHandle) {
-              await handle.cleanup();
               throw new HttpRouteError(400, 'BAD_REQUEST', 'Duplicate target field');
             }
             targetHandle = handle;
@@ -154,6 +207,10 @@ async function parseMultipartCopyTagGroup(
 
       bb.on('filesLimit', () => {
         fail(new HttpRouteError(400, 'BAD_REQUEST', 'Too many multipart files'));
+      });
+
+      bb.on('fieldsLimit', () => {
+        fail(new HttpRouteError(400, 'BAD_REQUEST', 'Too many multipart fields'));
       });
 
       bb.on('error', fail);
@@ -194,8 +251,17 @@ async function parseMultipartCopyTagGroup(
       target: targetHandle,
     };
   } catch (error) {
-    await Promise.all([sourceHandle?.cleanup(), targetHandle?.cleanup()]).catch(() => {});
+    await Promise.allSettled(pendingFileWrites);
+    await Promise.allSettled([
+      sourceHandle?.cleanup(),
+      targetHandle?.cleanup(),
+      ...createdHandles.map((h) => h.cleanup()),
+    ]);
     throw error;
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 }
 
@@ -205,7 +271,7 @@ export async function handleExifCopyTagGroup(
   ctx: RouteContext,
 ): Promise<void> {
   const startedAtMs = Date.now();
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
   const contentType = (getHeaderString(req, 'content-type') ?? '').toLowerCase();
 
   let cleanupSource: (() => Promise<void>) | undefined;
@@ -248,11 +314,9 @@ export async function handleExifCopyTagGroup(
       sourcePath = resolvedSource.path;
       targetPath = targetWork.path;
     } else if (contentType.includes('multipart/form-data')) {
-      remoteOutputPath = await validateOptionalWritePath(
-        ctx.pathGuard,
-        getHeaderString(req, 'x-irr-remote-output-path'),
-      );
-      const parsed = await parseMultipartCopyTagGroup(req, ctx);
+      const rawRemoteOutput = decodeRemoteOutputPathHeader(getHeaderString(req, 'x-irr-remote-output-path'));
+      remoteOutputPath = await validateOptionalWritePath(ctx.pathGuard, rawRemoteOutput);
+      const parsed = await parseMultipartCopyTagGroup(req, ctx, signal);
       cleanupSource = parsed.source.cleanup;
       cleanupTarget = parsed.target.cleanup;
 

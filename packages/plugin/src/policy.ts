@@ -1,10 +1,11 @@
 import {
   type JobDomain,
-  MediaExecutionError,
   type OfflinePolicy,
-  RendererAuthError,
-  RendererBusyError,
   RendererUnavailableError,
+  isMediaExecutionError,
+  isRendererAuthError,
+  isRendererBusyError,
+  isRendererUnavailableError,
 } from '@immich-remote-render/protocol';
 import type { PluginLogger } from './health.js';
 
@@ -103,21 +104,21 @@ export class PolicyGate {
           if (this.shutdownSignal.aborted) {
             throw err;
           }
-          if (err instanceof MediaExecutionError) {
+          if (isMediaExecutionError(err)) {
             // Deterministic media failures must never trip the breaker.
             throw err;
           }
-          if (err instanceof RendererBusyError) {
+          if (isRendererBusyError(err)) {
             sawBusy = true;
             minRetryAfterMs = Math.min(minRetryAfterMs, err.retryAfterMs);
             continue;
           }
-          if (err instanceof RendererAuthError) {
+          if (isRendererAuthError(err)) {
             this.health.markFailure(url, true);
             this.logger?.error(`Renderer auth/containment error (${err.statusCode}): ${err.message}`);
             continue;
           }
-          if (err instanceof RendererUnavailableError) {
+          if (isRendererUnavailableError(err)) {
             this.health.markFailure(url, isImmediateConnectionError(err));
             continue;
           }

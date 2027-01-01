@@ -5,7 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { encodeOptionsHeader, PROTOCOL_VERSION } from '../packages/protocol/dist/index.js';
+import { encodeOptionsHeader, PROTOCOL_VERSION, redactText } from '../packages/protocol/dist/index.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -63,18 +63,22 @@ async function main() {
 
   try {
     console.log(`[verify] Starting renderer container ${image} on ${baseUrl}...`);
-    await execFileAsync('docker', [
-      'run',
-      '-d',
-      '--rm',
-      '--name',
-      containerName,
-      '-p',
-      `127.0.0.1:${port}:3004`,
-      '-e',
-      `RENDERER_API_KEY=${apiKey}`,
-      image,
-    ]);
+    await execFileAsync(
+      'docker',
+      [
+        'run',
+        '-d',
+        '--rm',
+        '--name',
+        containerName,
+        '-p',
+        `127.0.0.1:${port}:3004`,
+        '-e',
+        'RENDERER_API_KEY',
+        image,
+      ],
+      { env: { ...process.env, RENDERER_API_KEY: apiKey } },
+    );
 
     const health = await waitForHealth(baseUrl);
     if (health.status !== 'ok' || health.protocolVersion !== PROTOCOL_VERSION) {
@@ -307,6 +311,7 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('[verify] FAILED:', err);
+  const msg = err instanceof Error ? redactText(err.stack ?? err.message) : redactText(String(err));
+  console.error('[verify] FAILED:', msg);
   process.exit(1);
 });

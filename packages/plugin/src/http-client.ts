@@ -32,6 +32,10 @@ import {
   type TranscodeOptions,
   type WriteExifOptions,
   encodeOptionsHeader,
+  isAvailabilityError,
+  isMediaExecutionError,
+  isPathNotAccessibleError,
+  isRendererAuthError,
   redactText,
 } from '@immich-remote-render/protocol';
 import { type PathMapping, mapLocalToRemote } from './path-map.js';
@@ -52,6 +56,34 @@ function sanitizeFilename(filePath: string): string {
   return base.length > 0 ? base : 'upload.bin';
 }
 
+function encodeFilenameHeader(filePath: string): string {
+  return encodeURIComponent(sanitizeFilename(filePath));
+}
+
+function encodeRemotePathHeader(remotePath: string): string {
+  return Buffer.from(remotePath, 'utf8').toString('base64url');
+}
+
+function assertOctetStreamContentType(res: http.IncomingMessage, urlPath: string): void {
+  const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
+  if (!contentType.includes('application/octet-stream')) {
+    res.resume();
+    throw new RendererUnavailableError(
+      `Unexpected Content-Type ${JSON.stringify(contentType || 'missing')} on ${urlPath} (expected application/octet-stream)`,
+      { immediateBreaker: false },
+    );
+  }
+}
+
+function parseResultOkHeader(res: http.IncomingMessage): boolean {
+  const raw = res.headers['x-irr-result-ok'];
+  const val = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase();
+  if (val === 'false') {
+    return false;
+  }
+  return true;
+}
+
 function combineSignals(timeoutMs: number, signal?: AbortSignal): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
@@ -59,11 +91,10 @@ function combineSignals(timeoutMs: number, signal?: AbortSignal): AbortSignal {
 
 function mapTransportError(err: unknown): Error {
   if (
-    err instanceof RendererUnavailableError ||
-    err instanceof RendererBusyError ||
-    err instanceof RendererAuthError ||
-    err instanceof PathNotAccessibleError ||
-    err instanceof MediaExecutionError
+    isAvailabilityError(err) ||
+    isRendererAuthError(err) ||
+    isPathNotAccessibleError(err) ||
+    isMediaExecutionError(err)
   ) {
     return err;
   }
@@ -338,7 +369,7 @@ export class RendererHttpClient {
           responseReceived = true;
           void (async () => {
             try {
-              if ((res.statusCode ?? 500) >= 400) {
+              if ((res.statusCode ?? 500) >= 300) {
                 const httpErr = await parseHttpError(res, options.urlPath);
                 finishReject(httpErr);
                 return;
@@ -460,7 +491,7 @@ export class RendererHttpClient {
             handleResponse: options.handleResponse,
           });
         } catch (err) {
-          if (!(err instanceof PathNotAccessibleError)) {
+          if (!isPathNotAccessibleError(err)) {
             throw err;
           }
           // 409 PATH_NOT_ACCESSIBLE: transparently retry once via HTTP streaming.
@@ -484,13 +515,13 @@ export class RendererHttpClient {
         'Content-Type': 'application/octet-stream',
         'Content-Length': String(statSize),
         'X-IRR-Options': encodeOptionsHeader(options.requestOptions ?? {}),
-        'X-IRR-Filename': sanitizeFilename(filePath),
+        'X-IRR-Filename': encodeFilenameHeader(filePath),
       };
       if (options.outputExt) {
         headers['X-IRR-Output-Ext'] = options.outputExt;
       }
       if (options.remoteOutputPath) {
-        headers['X-IRR-Remote-Output-Path'] = options.remoteOutputPath;
+        headers['X-IRR-Remote-Output-Path'] = encodeRemotePathHeader(options.remoteOutputPath);
       }
 
       return this.requestWithHandler<T>({
@@ -519,7 +550,7 @@ export class RendererHttpClient {
       headers['X-IRR-Output-Ext'] = options.outputExt;
     }
     if (options.remoteOutputPath) {
-      headers['X-IRR-Remote-Output-Path'] = options.remoteOutputPath;
+      headers['X-IRR-Remote-Output-Path'] = encodeRemotePathHeader(options.remoteOutputPath);
     }
 
     return this.requestWithHandler<T>({
@@ -547,6 +578,7 @@ export class RendererHttpClient {
     res: http.IncomingMessage,
     output: string | Writable,
     combinedSignal: AbortSignal,
+    urlPath: string,
   ): Promise<void> {
     const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
     if (contentType.includes('application/json')) {
@@ -554,11 +586,30 @@ export class RendererHttpClient {
       DirectWriteResponseSchema.parse(JSON.parse(buf.toString('utf8')));
       return;
     }
+    assertOctetStreamContentType(res, urlPath);
     if (typeof output === 'string') {
       await writeResponseAtomically(res, output, combinedSignal);
       return;
     }
     await pipeline(res, output, { signal: combinedSignal });
+  }
+
+  private async handleExifWriteResponse(
+    res: http.IncomingMessage,
+    targetPath: string,
+    urlPath: string,
+    combinedSignal: AbortSignal,
+  ): Promise<boolean> {
+    const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      const buf = await readFullBuffer(res);
+      const parsed = DirectWriteResponseSchema.parse(JSON.parse(buf.toString('utf8')));
+      return parsed.ok ?? true;
+    }
+    assertOctetStreamContentType(res, urlPath);
+    const ok = parseResultOkHeader(res);
+    await writeResponseAtomically(res, targetPath, combinedSignal);
+    return ok;
   }
 
   async getHealth(baseUrl: string, signal?: AbortSignal): Promise<HealthResponse> {
@@ -613,7 +664,8 @@ export class RendererHttpClient {
       remoteOutputPath,
       timeoutMs: this.videoTimeoutMs,
       signal,
-      handleResponse: (res, combinedSignal) => this.handleFileOrDirectResponse(res, output, combinedSignal),
+      handleResponse: (res, combinedSignal) =>
+        this.handleFileOrDirectResponse(res, output, combinedSignal, '/v1/video/transcode'),
     });
   }
 
@@ -630,7 +682,10 @@ export class RendererHttpClient {
       requestOptions: options,
       timeoutMs: this.requestTimeoutMs,
       signal,
-      handleResponse: (res) => readFullBuffer(res),
+      handleResponse: (res) => {
+        assertOctetStreamContentType(res, '/v1/video/frame');
+        return readFullBuffer(res);
+      },
     });
   }
 
@@ -726,14 +781,20 @@ export class RendererHttpClient {
         sendBody: async (req) => {
           req.write(payload);
         },
-        handleResponse: (res, combinedSignal) => this.handleFileOrDirectResponse(res, outputPath, combinedSignal),
+        handleResponse: (res, combinedSignal) =>
+          this.handleFileOrDirectResponse(
+            res,
+            outputPath,
+            combinedSignal,
+            `/v1/image/sessions/${encodeURIComponent(sessionId)}/thumbnail`,
+          ),
       });
     };
 
     try {
       await runCall(true);
     } catch (err) {
-      if (err instanceof PathNotAccessibleError && remoteOutputPath) {
+      if (isPathNotAccessibleError(err) && remoteOutputPath) {
         await runCall(false);
         return;
       }
@@ -747,11 +808,12 @@ export class RendererHttpClient {
     options?: GenerateThumbhashOptions,
     signal?: AbortSignal,
   ): Promise<Buffer> {
+    const urlPath = `/v1/image/sessions/${encodeURIComponent(sessionId)}/thumbhash`;
     const payload = Buffer.from(JSON.stringify(options ?? {}), 'utf8');
     return this.requestWithHandler<Buffer>({
       baseUrl,
       method: 'POST',
-      urlPath: `/v1/image/sessions/${encodeURIComponent(sessionId)}/thumbhash`,
+      urlPath,
       timeoutMs: this.requestTimeoutMs,
       signal,
       headers: {
@@ -761,7 +823,10 @@ export class RendererHttpClient {
       sendBody: async (req) => {
         req.write(payload);
       },
-      handleResponse: (res) => readFullBuffer(res),
+      handleResponse: (res) => {
+        assertOctetStreamContentType(res, urlPath);
+        return readFullBuffer(res);
+      },
     });
   }
 
@@ -831,7 +896,10 @@ export class RendererHttpClient {
       requestOptions: options,
       timeoutMs: this.requestTimeoutMs,
       signal,
-      handleResponse: (res) => readFullBuffer(res),
+      handleResponse: (res) => {
+        assertOctetStreamContentType(res, '/v1/metadata/extract-binary-tag');
+        return readFullBuffer(res);
+      },
     });
   }
 
@@ -863,9 +931,8 @@ export class RendererHttpClient {
   ): Promise<boolean> {
     const outputExt = path.extname(targetPath) || undefined;
     const remoteOutputPath = this.resolveRemoteOutputPath(targetPath);
-    let ok = true;
 
-    await this.sendSingleInputRequest<void>({
+    return this.sendSingleInputRequest<boolean>({
       baseUrl,
       urlPath: '/v1/exif/write',
       input: targetPath,
@@ -874,19 +941,9 @@ export class RendererHttpClient {
       remoteOutputPath,
       timeoutMs: this.requestTimeoutMs,
       signal,
-      handleResponse: async (res, combinedSignal) => {
-        const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
-        if (contentType.includes('application/json')) {
-          const buf = await readFullBuffer(res);
-          const parsed = DirectWriteResponseSchema.parse(JSON.parse(buf.toString('utf8')));
-          ok = parsed.ok ?? true;
-          return;
-        }
-        await writeResponseAtomically(res, targetPath, combinedSignal);
-      },
+      handleResponse: (res, combinedSignal) =>
+        this.handleExifWriteResponse(res, targetPath, '/v1/exif/write', combinedSignal),
     });
-
-    return ok;
   }
 
   async copyTagGroup(
@@ -899,18 +956,9 @@ export class RendererHttpClient {
     const remoteSourcePath = mapLocalToRemote(sourcePath, this.pathMappings);
     const remoteTargetPath = mapLocalToRemote(targetPath, this.pathMappings);
     const remoteOutputPath = this.resolveRemoteOutputPath(targetPath);
-    let ok = true;
 
-    const handleCopyResponse = async (res: http.IncomingMessage, combinedSignal: AbortSignal) => {
-      const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
-      if (contentType.includes('application/json')) {
-        const buf = await readFullBuffer(res);
-        const parsed = DirectWriteResponseSchema.parse(JSON.parse(buf.toString('utf8')));
-        ok = parsed.ok ?? true;
-        return;
-      }
-      await writeResponseAtomically(res, targetPath, combinedSignal);
-    };
+    const handleCopyResponse = (res: http.IncomingMessage, combinedSignal: AbortSignal) =>
+      this.handleExifWriteResponse(res, targetPath, '/v1/exif/copy-tag-group', combinedSignal);
 
     if (remoteSourcePath && remoteTargetPath) {
       try {
@@ -923,7 +971,7 @@ export class RendererHttpClient {
           }),
           'utf8',
         );
-        await this.requestWithHandler<void>({
+        return await this.requestWithHandler<boolean>({
           baseUrl,
           method: 'POST',
           urlPath: '/v1/exif/copy-tag-group',
@@ -938,9 +986,8 @@ export class RendererHttpClient {
           },
           handleResponse: handleCopyResponse,
         });
-        return ok;
       } catch (err) {
-        if (!(err instanceof PathNotAccessibleError)) {
+        if (!isPathNotAccessibleError(err)) {
           throw err;
         }
         // Fall through to multipart streaming retry.
@@ -975,7 +1022,7 @@ export class RendererHttpClient {
       `Content-Type: application/octet-stream\r\n\r\n`;
     const closingBoundary = `\r\n--${boundary}--\r\n`;
 
-    await this.requestWithHandler<void>({
+    return this.requestWithHandler<boolean>({
       baseUrl,
       method: 'POST',
       urlPath: '/v1/exif/copy-tag-group',
@@ -983,7 +1030,7 @@ export class RendererHttpClient {
       signal,
       headers: {
         'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        ...(remoteOutputPath ? { 'X-IRR-Remote-Output-Path': remoteOutputPath } : {}),
+        ...(remoteOutputPath ? { 'X-IRR-Remote-Output-Path': encodeRemotePathHeader(remoteOutputPath) } : {}),
       },
       sendBody: async (req, combinedSignal) => {
         await writeChunkToReq(req, optionsPart);
@@ -995,7 +1042,5 @@ export class RendererHttpClient {
       },
       handleResponse: handleCopyResponse,
     });
-
-    return ok;
   }
 }

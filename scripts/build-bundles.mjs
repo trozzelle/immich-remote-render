@@ -29,6 +29,7 @@ const targets = [
   {
     entry: path.join(rootDir, 'packages/plugin/src/register.ts'),
     outfile: path.join(rootDir, 'dist/plugin/register.mjs'),
+    external: ['./runtime-hook.mjs'],
   },
   {
     entry: path.join(rootDir, 'packages/plugin/src/loader.ts'),
@@ -52,6 +53,7 @@ for (const target of targets) {
     ...commonOptions,
     entryPoints: [target.entry],
     outfile: target.outfile,
+    ...(target.external ? { external: target.external } : {}),
   });
   built++;
 }

@@ -7,6 +7,10 @@ export interface ClassLike {
   prototype?: object;
 }
 
+/**
+ * Verifies that `targetClass.prototype` exposes every expected method before patching.
+ * `_name` identifies the repository/core in caller diagnostics; callers format log output from `missing`.
+ */
 export function verifyRepositoryContract(
   targetClass: ClassLike | undefined,
   requiredMethods: readonly string[],

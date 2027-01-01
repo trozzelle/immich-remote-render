@@ -1,3 +1,5 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { PROTOCOL_VERSION } from '@immich-remote-render/protocol';
 import { HealthMonitor } from '../src/health.js';
@@ -80,5 +82,44 @@ describe('HealthMonitor', () => {
 
     await monitor.probeAll();
     expect(monitor.getHealthyRenderers()).toEqual([]);
+  });
+
+  it('settles probeAll promptly when a server drops the HTTP response mid-stream or returns 3xx', async () => {
+    let mode: 'drop' | 'redirect' = 'drop';
+    const server = http.createServer((_req, res) => {
+      if (mode === 'redirect') {
+        res.writeHead(302, { Location: 'http://127.0.0.1/other', Connection: 'close' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.write('{"status":');
+      res.socket?.destroy();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+
+    try {
+      const monitor = new HealthMonitor({
+        urls: [`http://127.0.0.1:${port}`],
+        healthIntervalMs: 1000,
+        healthTimeoutMs: 5000,
+        failureThreshold: 1,
+      });
+
+      // If close/aborted without res.end() hung, probeAll would wait 5000ms instead of settling immediately.
+      const startDrop = Date.now();
+      await monitor.probeAll();
+      expect(Date.now() - startDrop).toBeLessThan(1500);
+      expect(monitor.getHealthyRenderers()).toEqual([]);
+
+      mode = 'redirect';
+      await monitor.probeAll();
+      expect(monitor.getHealthyRenderers()).toEqual([]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

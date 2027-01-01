@@ -19,11 +19,11 @@ export async function handleMetadataReadTags(
   res: ServerResponse,
   ctx: RouteContext,
 ): Promise<void> {
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
   let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, ReadTagsOptionsSchema, { optionalOptions: true });
+    const input = await resolveSingleInput(req, ctx, ReadTagsOptionsSchema, { optionalOptions: true, signal });
     cleanupInput = input.cleanup;
 
     const tags = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>
@@ -42,11 +42,11 @@ export async function handleMetadataExtractBinaryTag(
   res: ServerResponse,
   ctx: RouteContext,
 ): Promise<void> {
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
   let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, ExtractBinaryTagOptionsSchema);
+    const input = await resolveSingleInput(req, ctx, ExtractBinaryTagOptionsSchema, { signal });
     cleanupInput = input.cleanup;
 
     const binary = await runWithSemaphore(ctx.semaphores.metadata, signal, () =>

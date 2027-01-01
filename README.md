@@ -8,7 +8,7 @@ Offload heavy Immich media processing — video transcoding, thumbnail & editor 
 - **100% Immich runtime parity:** The remote renderer container layers directly onto `ghcr.io/immich-app/immich-server:${IMMICH_VERSION}`, running the exact same `@immich/native-core`, `ffmpeg`/`ffprobe`, `thumbhash`, and `exiftool-vendored`.
 - **Zero-mount HTTP by default + optional NFS/SMB fast path:** Streams files over LAN HTTP without exposing PostgreSQL or Redis; automatically switches to zero-copy local reads (and opt-in direct atomic writes) when path mappings are configured.
 - **Per-job-domain offline policies:** Configure `wait`, `fallback`, or `local` independently for `video`, `thumbnail`, and `metadata`, plus multi-renderer priority failover.
-- **Fail-safe upgrades:** Startup Contract Self-Check verifies Immich's repository seam on boot and falls back safely to unmodified local execution if an upstream update changes a method signature.
+- **Fail-safe upgrades:** Startup Contract Self-Check verifies expected repository methods exist on boot and falls back safely to unmodified local execution if an upstream update removes or renames them, complemented by live release parity checks.
 
 ## Quick Start
 
@@ -25,10 +25,10 @@ make docker-build IMMICH_VERSION=v4.0.1
 Generate a shared API key (`openssl rand -hex 32`) and launch via [docker/compose.renderer.yml](docker/compose.renderer.yml):
 
 ```sh
-RENDERER_API_KEY=<your-secret-key> docker compose -f docker/compose.renderer.yml up -d
+RENDERER_API_KEY=<your-secret-key> docker compose -f docker/compose.renderer.yml --profile cpu up -d
 ```
 
-For NVIDIA NVENC or VAAPI GPU passthrough, enable the `nvidia` or `vaapi` profile in [docker/compose.renderer.yml](docker/compose.renderer.yml).
+For NVIDIA NVENC or VAAPI GPU passthrough, use `--profile nvidia` or `--profile vaapi` with [docker/compose.renderer.yml](docker/compose.renderer.yml).
 
 ### 3. Attach the Plugin to Your `immich-server` Stack
 

@@ -57,6 +57,18 @@ async function fetchJson(targetUrl: string, signal: AbortSignal): Promise<unknow
   const client = parsed.protocol === 'https:' ? https : http;
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const settleResolve = (value: unknown) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const settleReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
     const req = client.request(
       parsed,
       {
@@ -71,23 +83,35 @@ async function fetchJson(targetUrl: string, signal: AbortSignal): Promise<unknow
         res.on('data', (chunk: Buffer) => {
           chunks.push(chunk);
         });
+        res.on('error', (err) => {
+          settleReject(err);
+        });
+        res.on('aborted', () => {
+          settleReject(new Error(`Response aborted from ${redactUrl(targetUrl)}`));
+        });
+        res.on('close', () => {
+          if (!res.complete) {
+            settleReject(new Error(`Response closed prematurely from ${redactUrl(targetUrl)}`));
+          }
+        });
         res.on('end', () => {
           const body = Buffer.concat(chunks).toString('utf8');
-          if ((res.statusCode ?? 500) >= 400) {
-            reject(new Error(`HTTP ${res.statusCode ?? 500} from ${redactUrl(targetUrl)}`));
+          const status = res.statusCode ?? 500;
+          if (status >= 300) {
+            settleReject(new Error(`HTTP ${status} from ${redactUrl(targetUrl)}`));
             return;
           }
           try {
-            resolve(JSON.parse(body));
+            settleResolve(JSON.parse(body));
           } catch (err) {
-            reject(new Error(`Invalid JSON from ${redactUrl(targetUrl)}: ${String(err)}`));
+            settleReject(new Error(`Invalid JSON from ${redactUrl(targetUrl)}: ${String(err)}`));
           }
         });
       },
     );
 
     req.on('error', (err) => {
-      reject(err);
+      settleReject(err);
     });
     req.end();
   });

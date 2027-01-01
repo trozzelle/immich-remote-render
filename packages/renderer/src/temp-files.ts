@@ -21,6 +21,12 @@ export interface TempFileHandle {
   cleanup(): Promise<void>;
 }
 
+export interface ReceiveStreamOptions {
+  maxBytes?: number;
+  signal?: AbortSignal;
+  onChunk?: (chunkBytes: number) => void;
+}
+
 const SAFE_EXT_RE = /^\.[A-Za-z0-9_-]{1,16}$/;
 
 export function sanitizeExtension(filenameOrExt?: string): string {
@@ -85,8 +91,27 @@ export class TempFileManager {
   async receiveStreamToTemp(
     source: Readable,
     filenameOrExt?: string,
-    maxBytes = this.maxUploadBytes,
+    signalOrOptions?: AbortSignal | number | ReceiveStreamOptions,
+    signalArg?: AbortSignal,
   ): Promise<TempFileHandle> {
+    let maxBytes = this.maxUploadBytes;
+    let signal = signalArg;
+    let onChunk: ((chunkBytes: number) => void) | undefined;
+
+    if (typeof signalOrOptions === 'number') {
+      maxBytes = signalOrOptions;
+    } else if (signalOrOptions && 'aborted' in signalOrOptions) {
+      signal = signalOrOptions;
+    } else if (signalOrOptions) {
+      maxBytes = signalOrOptions.maxBytes ?? this.maxUploadBytes;
+      signal = signalOrOptions.signal ?? signalArg;
+      onChunk = signalOrOptions.onChunk;
+    }
+
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+
     const filePath = this.createTempPath(filenameOrExt);
     let bytes = 0;
 
@@ -97,12 +122,23 @@ export class TempFileManager {
           callback(new PayloadTooLargeError(maxBytes));
           return;
         }
+        try {
+          onChunk?.(chunk.length);
+        } catch (err) {
+          callback(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
         callback(null, chunk);
       },
     });
 
     try {
-      await pipeline(source, byteCounter, fsSync.createWriteStream(filePath));
+      await pipeline(
+        source,
+        byteCounter,
+        fsSync.createWriteStream(filePath),
+        signal ? { signal } : undefined,
+      );
       return {
         path: filePath,
         bytes,
@@ -112,6 +148,9 @@ export class TempFileManager {
       };
     } catch (error) {
       await fs.rm(filePath, { force: true }).catch(() => {});
+      if (signal?.aborted && !(error instanceof PayloadTooLargeError) && signal.reason !== undefined) {
+        throw signal.reason;
+      }
       throw error;
     }
   }
@@ -119,12 +158,37 @@ export class TempFileManager {
   async atomicDirectWriteFromFile(sourcePath: string, targetPath: string): Promise<number> {
     await fs.mkdir(path.dirname(targetPath), { recursive: true });
     const tmpTarget = `${targetPath}.irr.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    let fh: fs.FileHandle | undefined;
     try {
-      await pipeline(fsSync.createReadStream(sourcePath), fsSync.createWriteStream(tmpTarget));
-      const stat = await fs.stat(tmpTarget);
+      fh = await fs.open(
+        tmpTarget,
+        fsSync.constants.O_CREAT |
+          fsSync.constants.O_EXCL |
+          fsSync.constants.O_WRONLY |
+          fsSync.constants.O_NOFOLLOW,
+        0o644,
+      );
+      const ws = fh.createWriteStream();
+      fh = undefined;
+      await pipeline(fsSync.createReadStream(sourcePath), ws);
+      const stat = await fs.lstat(tmpTarget);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        throw new Error('Refusing to rename non-regular temp output');
+      }
+      try {
+        const targetStat = await fs.lstat(targetPath);
+        if (targetStat.isSymbolicLink()) {
+          throw new Error('Symlinks are not permitted at direct-write target');
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw err;
+        }
+      }
       await fs.rename(tmpTarget, targetPath);
       return stat.size;
     } catch (error) {
+      await fh?.close().catch(() => {});
       await fs.rm(tmpTarget, { force: true }).catch(() => {});
       throw error;
     }

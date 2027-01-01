@@ -353,7 +353,9 @@ describe('end-to-end plugin <-> renderer integration', () => {
     expect((await metadata.extractBinaryTag(photoIn, 'ThumbnailImage' as never)).toString()).toBe('binary-tag-bytes');
 
     await metadata.writeTags(photoIn as never, { Rating: 5 } as never);
-    expect(localCalls).toEqual(['writeTags']);
+    // getVideoInterfaces runs once to capture local fallback values for live getters;
+    // no other heavy media or metadata op should execute locally except writeTags.
+    expect(localCalls.filter((c) => c !== 'getVideoInterfaces')).toEqual(['writeTags']);
   });
 
   it('supports shared-mount fast path (ro + writeDirect) and transparent 409 HTTP fallback', async () => {

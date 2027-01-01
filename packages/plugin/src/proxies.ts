@@ -6,15 +6,16 @@ import {
   type ExifConstructors,
   type GenerateThumbhashOptions,
   type GenerateThumbnailOptions,
-  MediaExecutionError,
   type ProbeOptions,
   type ReadTagsOptions,
-  RendererAuthError,
-  RendererBusyError,
   RendererUnavailableError,
   type TranscodeOptions,
   decodeWireValue,
   encodeWireValue,
+  isAvailabilityError,
+  isMediaExecutionError,
+  isRendererAuthError,
+  isRendererUnavailableError,
   redactText,
 } from '@immich-remote-render/protocol';
 import type { PluginConfig, PluginLogLevel } from './config.js';
@@ -88,6 +89,7 @@ export class PluginRuntime {
   readonly httpClient: RendererHttpClient;
   private exifConstructors?: ExifConstructors;
   private exifResolved = false;
+  private exifConstructorsPromise?: Promise<ExifConstructors | undefined>;
 
   constructor(optionsOrConfig: PluginConfig | PluginRuntimeOptions) {
     const opts = isPluginRuntimeOptions(optionsOrConfig)
@@ -137,14 +139,26 @@ export class PluginRuntime {
   setExifConstructors(ctors: ExifConstructors): void {
     this.exifConstructors = ctors;
     this.exifResolved = true;
+    this.exifConstructorsPromise = Promise.resolve(ctors);
   }
 
   async resolveExifConstructors(): Promise<ExifConstructors | undefined> {
     if (this.exifResolved) {
       return this.exifConstructors;
     }
-    this.exifResolved = true;
+    if (!this.exifConstructorsPromise) {
+      this.exifConstructorsPromise = this.loadExifConstructors().then((ctors) => {
+        if (!this.exifResolved) {
+          this.exifConstructors = ctors;
+          this.exifResolved = true;
+        }
+        return this.exifConstructors;
+      });
+    }
+    return this.exifConstructorsPromise;
+  }
 
+  private async loadExifConstructors(): Promise<ExifConstructors | undefined> {
     const moduleName = 'exiftool-vendored';
     const loaders: Array<() => Promise<unknown>> = [
       () => import(moduleName),
@@ -162,13 +176,12 @@ export class PluginRuntime {
       try {
         const mod = (await load()) as Record<string, unknown>;
         if (mod && (mod.ExifDateTime || mod.BinaryField)) {
-          this.exifConstructors = {
+          return {
             ExifDateTime: mod.ExifDateTime as ExifConstructors['ExifDateTime'],
             ExifDate: mod.ExifDate as ExifConstructors['ExifDate'],
             ExifTime: mod.ExifTime as ExifConstructors['ExifTime'],
             BinaryField: mod.BinaryField as ExifConstructors['BinaryField'],
           };
-          return this.exifConstructors;
         }
       } catch {
         // Try next resolution candidate.
@@ -186,9 +199,9 @@ type AnyConstructor = {
 };
 
 function markFailureFromSessionError(runtime: PluginRuntime, url: string, err: unknown): void {
-  if (err instanceof RendererAuthError) {
+  if (isRendererAuthError(err)) {
     runtime.health.markFailure(url, true);
-  } else if (err instanceof RendererUnavailableError) {
+  } else if (isRendererUnavailableError(err)) {
     const immediate = err.immediateBreaker || /\b(ECONNREFUSED|EHOSTUNREACH|ENOTFOUND)\b/.test(err.message);
     runtime.health.markFailure(url, immediate);
   }
@@ -201,6 +214,10 @@ async function runSessionBitmapOp<T>(
   localOp: (localBmp: LocalBitmapLike) => Promise<T>,
   decodeLocalFn: () => Promise<LocalBitmapLike>,
 ): Promise<T> {
+  if (bitmap.closed) {
+    throw new Error('RemoteBitmap has been closed');
+  }
+
   const policy = runtime.policyGate.getPolicy('thumbnail');
   if (policy === 'local' || bitmap.localBitmap) {
     const localBmp = await bitmap.getOrDecodeLocal(decodeLocalFn);
@@ -208,6 +225,9 @@ async function runSessionBitmapOp<T>(
   }
 
   while (true) {
+    if (bitmap.closed) {
+      throw new Error('RemoteBitmap has been closed');
+    }
     if (runtime.shutdownController.signal.aborted) {
       const abortErr = new Error('Plugin shutting down');
       abortErr.name = 'AbortError';
@@ -225,10 +245,10 @@ async function runSessionBitmapOp<T>(
       if (runtime.shutdownController.signal.aborted) {
         throw err;
       }
-      if (err instanceof MediaExecutionError) {
+      if (isMediaExecutionError(err)) {
         throw err;
       }
-      if (!(err instanceof RendererUnavailableError || err instanceof RendererBusyError || err instanceof RendererAuthError)) {
+      if (!(isAvailabilityError(err) || isRendererAuthError(err))) {
         throw err;
       }
 
@@ -525,7 +545,8 @@ export function patchStorageCore(StorageCoreClass: AnyConstructor, runtime: Plug
     return false;
   }
 
-  const origGetVideoInterfaces = proto.getVideoInterfaces as () => Promise<unknown>;
+  type VideoInterfacesShape = { dri: string[]; mali: boolean };
+  const origGetVideoInterfaces = proto.getVideoInterfaces as () => Promise<VideoInterfacesShape>;
 
   proto.getVideoInterfaces = async function () {
     if (runtime.policyGate.getPolicy('video') === 'local') {
@@ -533,14 +554,50 @@ export function patchStorageCore(StorageCoreClass: AnyConstructor, runtime: Plug
     }
     try {
       await runtime.health.whenInitialProbeReady();
-      const caps = runtime.health.getCapabilities();
-      if (caps) {
-        return structuredClone(caps.videoInterfaces);
-      }
     } catch {
       // Fall back to local interfaces if remote discovery failed.
     }
-    return origGetVideoInterfaces.apply(this);
+
+    let localFallback: VideoInterfacesShape = { dri: [], mali: false };
+    try {
+      const localResult = await origGetVideoInterfaces.apply(this);
+      if (localResult && typeof localResult === 'object') {
+        localFallback = localResult;
+      }
+    } catch (err) {
+      if (!runtime.health.getCapabilities()) {
+        throw err;
+      }
+    }
+
+    const resolveActive = (): VideoInterfacesShape => {
+      if (runtime.policyGate.getPolicy('video') !== 'local') {
+        const caps = runtime.health.getCapabilities();
+        if (caps) {
+          return caps.videoInterfaces;
+        }
+      }
+      return localFallback;
+    };
+
+    const dynamicInterfaces = {} as VideoInterfacesShape;
+    Object.defineProperties(dynamicInterfaces, {
+      dri: {
+        enumerable: true,
+        configurable: true,
+        get() {
+          return [...resolveActive().dri];
+        },
+      },
+      mali: {
+        enumerable: true,
+        configurable: true,
+        get() {
+          return Boolean(resolveActive().mali);
+        },
+      },
+    });
+    return dynamicInterfaces;
   };
 
   proto.__irrPatched = true;

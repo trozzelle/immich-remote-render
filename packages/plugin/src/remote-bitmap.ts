@@ -60,16 +60,21 @@ export class RemoteBitmap {
   }
 
   async getOrDecodeLocal(decodeFn: () => Promise<LocalBitmapLike>): Promise<LocalBitmapLike> {
+    if (this.closed) {
+      throw new Error('RemoteBitmap has been closed');
+    }
     if (this.localBitmap) {
       return this.localBitmap;
     }
     if (!this.localDecodePromise) {
       this.localDecodePromise = decodeFn()
         .then((bmp) => {
-          this.localBitmap = bmp;
           if (this.closed) {
             this.disposeLocalBitmap(bmp);
+            this.localDecodePromise = undefined;
+            throw new Error('RemoteBitmap has been closed');
           }
+          this.localBitmap = bmp;
           return bmp;
         })
         .catch((err) => {
@@ -84,6 +89,10 @@ export class RemoteBitmap {
     failedSessionIdOrReopenFn: string | (() => Promise<RemoteSessionHandle>),
     maybeReopenFn?: () => Promise<RemoteSessionHandle>,
   ): Promise<RemoteSessionHandle> {
+    if (this.closed) {
+      throw new Error('RemoteBitmap has been closed');
+    }
+
     const failedSessionId = typeof failedSessionIdOrReopenFn === 'string' ? failedSessionIdOrReopenFn : undefined;
     const reopenFn = typeof failedSessionIdOrReopenFn === 'function' ? failedSessionIdOrReopenFn : maybeReopenFn!;
 
@@ -92,12 +101,19 @@ export class RemoteBitmap {
     }
 
     if (!this.reopenPromise) {
+      const oldSessionId = this.sessionId;
+      const oldRendererUrl = this.rendererUrl;
+
       this.reopenPromise = reopenFn()
         .then((handle) => {
-          this.sessionId = handle.sessionId;
-          this.rendererUrl = handle.rendererUrl;
           if (this.closed) {
             void this.closeRemote(handle.rendererUrl, handle.sessionId).catch(() => {});
+            throw new Error('RemoteBitmap has been closed');
+          }
+          this.sessionId = handle.sessionId;
+          this.rendererUrl = handle.rendererUrl;
+          if (oldSessionId !== handle.sessionId || oldRendererUrl !== handle.rendererUrl) {
+            void this.closeRemote(oldRendererUrl, oldSessionId).catch(() => {});
           }
           return handle;
         })

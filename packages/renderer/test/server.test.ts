@@ -438,4 +438,214 @@ describe('renderer HTTP server', () => {
     expect((await exec.extractBinaryTag('/a.jpg', 'MP')).toString()).toBe('/a.jpg:MP');
     await exec.teardown();
   });
+
+  it('validates FFmpeg options, enforces multipart aggregate limits, decodes wire EXIF dates/headers, and buckets unmatched metrics', async () => {
+    const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'irr-remediate-'));
+    const readRoot = path.join(rootTmp, 'read');
+    const writeRoot = path.join(rootTmp, 'write');
+    const scratchDir = path.join(rootTmp, 'scratch');
+    await fs.mkdir(readRoot, { recursive: true });
+    await fs.mkdir(writeRoot, { recursive: true });
+    await fs.mkdir(scratchDir, { recursive: true });
+    await fs.writeFile(path.join(readRoot, 'video.mp4'), 'video-bytes');
+    await fs.writeFile(path.join(readRoot, 'photo.jpg'), 'photo-bytes');
+
+    const executor = makeMockExecutor();
+    const cfg = loadRendererConfig({
+      RENDERER_HOST: '127.0.0.1',
+      RENDERER_PORT: '0',
+      RENDERER_API_KEY: 'test-secret',
+      RENDERER_TMP_DIR: scratchDir,
+      RENDERER_ALLOWED_ROOTS: readRoot,
+      RENDERER_ALLOWED_WRITE_ROOTS: writeRoot,
+      RENDERER_MAX_UPLOAD_BYTES: '64',
+      RENDERER_MAX_VIDEO_CONCURRENCY: '1',
+      RENDERER_MAX_QUEUED_JOBS: '0',
+      RENDERER_REQUEST_TIMEOUT_MS: '80',
+    });
+
+    const srv = await createRendererServer({ config: cfg, executor });
+    await srv.start();
+    closers.push(async () => {
+      await srv.stop();
+      await fs.rm(rootTmp, { recursive: true, force: true });
+    });
+
+    const base = srv.baseUrl();
+    const authHeaders = { Authorization: 'Bearer test-secret' };
+
+    // 1. FFmpeg option injection rejected with 400 on both transcode and frame before executor invocation
+    const badTranscode = await fetch(`${base}/v1/video/transcode`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'video.mp4'),
+        options: {
+          inputOptions: ['-protocol_whitelist', 'file,http'],
+          outputOptions: ['-c:v', 'libx264'],
+        },
+      }),
+    });
+    expect(badTranscode.status).toBe(400);
+    expect(executor.transcode).not.toHaveBeenCalled();
+
+    const badFrame = await fetch(`${base}/v1/video/frame`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'video.mp4'),
+        options: {
+          outputOptions: ['-vf', 'drawtext=text=pwn'],
+        },
+      }),
+    });
+    expect(badFrame.status).toBe(400);
+    expect(executor.getVideoFrame).not.toHaveBeenCalled();
+
+    // 2. Multipart aggregate byte limit rejection + zero leaked temp files
+    const bigForm = new FormData();
+    bigForm.set('options', JSON.stringify({ tagGroup: 'All' }));
+    bigForm.set('source', new Blob([Buffer.alloc(40, 'a')]), 'src.jpg');
+    bigForm.set('target', new Blob([Buffer.alloc(40, 'b')]), 'tgt.jpg');
+    const bigCopy = await fetch(`${base}/v1/exif/copy-tag-group`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: bigForm,
+    });
+    expect(bigCopy.status).toBe(413);
+    expect(await fs.readdir(scratchDir)).toEqual([]);
+
+    // 3. X-IRR-Result-Ok: false on binary writeExif + wire Date decoding
+    let capturedTags: Record<string, unknown> | undefined;
+    const capturedInputExts: string[] = [];
+    (executor.writeExif as ReturnType<typeof vi.fn>).mockImplementationOnce(async (tags, out) => {
+      capturedTags = tags;
+      capturedInputExts.push(path.extname(out));
+      const existing = await fs.readFile(out);
+      await fs.writeFile(out, Buffer.concat([existing, Buffer.from('-exif-false')]));
+      return false;
+    });
+    const exifBinaryRes = await fetch(`${base}/v1/exif/write`, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/octet-stream',
+        'X-IRR-Filename': encodeURIComponent('café-photo.jpg'),
+        'X-IRR-Options': encodeOptionsHeader({
+          tags: {
+            DateTimeOriginal: { __irrType: 'Date', iso: '2026-05-01T12:00:00.000Z' },
+          },
+        }),
+      },
+      body: Buffer.from('img-bytes'),
+    });
+    expect(exifBinaryRes.status).toBe(200);
+    expect(exifBinaryRes.headers.get('content-type')).toBe('application/octet-stream');
+    expect(exifBinaryRes.headers.get('x-irr-result-ok')).toBe('false');
+    expect(Buffer.from(await exifBinaryRes.arrayBuffer()).toString()).toBe('img-bytes-exif-false');
+    expect(capturedTags?.DateTimeOriginal).toBeInstanceOf(Date);
+    expect((capturedTags?.DateTimeOriginal as Date).toISOString()).toBe('2026-05-01T12:00:00.000Z');
+    expect(capturedInputExts).toEqual(['.jpg']);
+
+    // 4. Unicode X-IRR-Filename & base64url X-IRR-Remote-Output-Path on direct write
+    const unicodeOutPath = path.join(writeRoot, 'café/résumé-out.jpg');
+    const directUnicodeRes = await fetch(`${base}/v1/exif/write`, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/octet-stream',
+        'X-IRR-Filename': encodeURIComponent('ünïcödé.jpg'),
+        'X-IRR-Remote-Output-Path': Buffer.from(unicodeOutPath, 'utf8').toString('base64url'),
+        'X-IRR-Options': encodeOptionsHeader({ tags: { Orientation: 1 } }),
+      },
+      body: Buffer.from('uni-img'),
+    });
+    expect(directUnicodeRes.status).toBe(200);
+    expect(await directUnicodeRes.json()).toMatchObject({ writtenDirect: true, ok: true });
+    expect(await fs.readFile(unicodeOutPath, 'utf8')).toBe('uni-img-exif');
+
+    // 5. TOCTOU re-check in sendFileOrDirectWrite rejects symlink swapped mid-op with 403
+    const toctouTarget = path.join(writeRoot, 'toctou-out.mp4');
+    (executor.transcode as ReturnType<typeof vi.fn>).mockImplementationOnce(async (_in, out) => {
+      await fs.writeFile(out, Buffer.from('encoded'));
+      await fs.symlink(path.join(readRoot, 'video.mp4'), toctouTarget);
+    });
+    const toctouRes = await fetch(`${base}/v1/video/transcode`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'video.mp4'),
+        remoteOutputPath: toctouTarget,
+        options: { inputOptions: [], outputOptions: [] },
+      }),
+    });
+    expect(toctouRes.status).toBe(403);
+
+    // 6. runMediaOp awaits settlement before releasing semaphore/cleaning temp files on timeout
+    let releaseSlowFrame: (() => void) | undefined;
+    let sawFileExistAfterTimeout = false;
+    (executor.getVideoFrame as ReturnType<typeof vi.fn>).mockImplementationOnce(async (inPath) => {
+      await new Promise<void>((resolve) => {
+        releaseSlowFrame = resolve;
+      });
+      await fs.access(inPath);
+      sawFileExistAfterTimeout = true;
+      return Buffer.from('late-frame');
+    });
+    const slowFramePromise = fetch(`${base}/v1/video/frame`, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/octet-stream',
+        'X-IRR-Filename': 'clip.mp4',
+        'X-IRR-Options': encodeOptionsHeader({}),
+      },
+      body: Buffer.from('clip-bytes'),
+    });
+    // Wait past 80ms timeout while getVideoFrame is still pending
+    await new Promise((r) => setTimeout(r, 130));
+    // Semaphore slot must STILL be held while executor is pending -> 503 BUSY
+    const busyWhilePending = await fetch(`${base}/v1/video/frame`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ remotePath: path.join(readRoot, 'video.mp4'), options: {} }),
+    });
+    expect(busyWhilePending.status).toBe(503);
+
+    releaseSlowFrame?.();
+    const slowFrameRes = await slowFramePromise;
+    expect(slowFrameRes.status).toBe(504);
+    expect(sawFileExistAfterTimeout).toBe(true);
+    expect(await fs.readdir(scratchDir)).toEqual([]);
+
+    // 7. sendRouteError redacts secrets in remotePath
+    const redactedErrRes = await fetch(`${base}/v1/video/probe`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'Bearer secret-path-token/missing.mp4'),
+        options: {},
+      }),
+    });
+    expect(redactedErrRes.status).toBe(409);
+    const redactedErrBody = (await redactedErrRes.json()) as { remotePath?: string };
+    expect(redactedErrBody.remotePath).toBeDefined();
+    expect(redactedErrBody.remotePath).not.toContain('secret-path-token');
+    expect(redactedErrBody.remotePath).toContain('[REDACTED]');
+
+    // 8. UNMATCHED metrics bucket prevents unbounded route map growth on probes
+    await fetch(`${base}/probe-one`);
+    await fetch(`${base}/probe-two/with/segments`);
+    await fetch(`${base}/v1/does-not-exist`, { method: 'POST', headers: authHeaders });
+    await fetch(`${base}/health`, { method: 'PUT' });
+
+    const metricsRes = await fetch(`${base}/metrics`, { headers: authHeaders });
+    expect(metricsRes.status).toBe(200);
+    const metricsJson = (await metricsRes.json()) as { requestsByRoute: Record<string, number> };
+    expect(metricsJson.requestsByRoute.UNMATCHED).toBe(4);
+    expect(metricsJson.requestsByRoute['GET /probe-one']).toBeUndefined();
+    expect(metricsJson.requestsByRoute['GET /probe-two/with/segments']).toBeUndefined();
+    expect(metricsJson.requestsByRoute['POST /v1/does-not-exist']).toBeUndefined();
+    expect(metricsJson.requestsByRoute['PUT /health']).toBeUndefined();
+  });
 });

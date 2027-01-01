@@ -43,6 +43,40 @@ const SESSION_THUMBNAIL_RE = /^\/v1\/image\/sessions\/([^/]+)\/thumbnail$/;
 const SESSION_THUMBHASH_RE = /^\/v1\/image\/sessions\/([^/]+)\/thumbhash$/;
 const SESSION_ITEM_RE = /^\/v1\/image\/sessions\/([^/]+)$/;
 
+const KNOWN_STATIC_ROUTES = new Set([
+  'GET /health',
+  'GET /capabilities',
+  'GET /metrics',
+  'POST /v1/video/transcode',
+  'POST /v1/video/frame',
+  'POST /v1/video/probe',
+  'POST /v1/video/probe-packets',
+  'POST /v1/image/sessions',
+  'POST /v1/image/metadata',
+  'POST /v1/metadata/read-tags',
+  'POST /v1/metadata/extract-binary-tag',
+  'POST /v1/exif/embedded-images',
+  'POST /v1/exif/write',
+  'POST /v1/exif/copy-tag-group',
+]);
+
+function resolveMetricsRouteKey(method: string, pathname: string): string {
+  const candidate = `${method} ${pathname}`;
+  if (KNOWN_STATIC_ROUTES.has(candidate)) {
+    return candidate;
+  }
+  if (method === 'POST' && SESSION_THUMBNAIL_RE.test(pathname)) {
+    return 'POST /v1/image/sessions/:id/thumbnail';
+  }
+  if (method === 'POST' && SESSION_THUMBHASH_RE.test(pathname)) {
+    return 'POST /v1/image/sessions/:id/thumbhash';
+  }
+  if (method === 'DELETE' && SESSION_ITEM_RE.test(pathname)) {
+    return 'DELETE /v1/image/sessions/:id';
+  }
+  return 'UNMATCHED';
+}
+
 export async function createRendererServer(deps: RendererServerDeps): Promise<RendererServer> {
   const { config, executor } = deps;
   const logger = deps.logger ?? new StructuredLogger(config.logLevel);
@@ -96,16 +130,8 @@ export async function createRendererServer(deps: RendererServerDeps): Promise<Re
     const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
     const pathname = parsedUrl.pathname;
 
-    const normalizedPath = SESSION_THUMBNAIL_RE.test(pathname)
-      ? '/v1/image/sessions/:id/thumbnail'
-      : SESSION_THUMBHASH_RE.test(pathname)
-        ? '/v1/image/sessions/:id/thumbhash'
-        : SESSION_ITEM_RE.test(pathname)
-          ? '/v1/image/sessions/:id'
-          : pathname;
-
     metrics.requestsTotal += 1;
-    const routeKey = `${method} ${normalizedPath}`;
+    const routeKey = resolveMetricsRouteKey(method, pathname);
     metrics.requestsByRoute[routeKey] = (metrics.requestsByRoute[routeKey] ?? 0) + 1;
 
     // Public endpoints

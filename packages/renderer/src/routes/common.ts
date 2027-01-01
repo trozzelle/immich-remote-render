@@ -61,6 +61,32 @@ export function getHeaderString(req: IncomingMessage, name: string): string | un
   return val;
 }
 
+export function decodeFilenameHeader(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export function decodeRemoteOutputPathHeader(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('/')) {
+    return trimmed;
+  }
+  if (!/^[A-Za-z0-9_-]+$/.test(trimmed)) {
+    throw new HttpRouteError(400, 'BAD_REQUEST', 'Invalid X-IRR-Remote-Output-Path header');
+  }
+  const decoded = Buffer.from(trimmed, 'base64url').toString('utf8');
+  if (!decoded) {
+    throw new HttpRouteError(400, 'BAD_REQUEST', 'Invalid X-IRR-Remote-Output-Path header');
+  }
+  return decoded;
+}
+
 export function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
   const payload = JSON.stringify(body);
   const buf = Buffer.from(payload, 'utf8');
@@ -90,26 +116,34 @@ export async function sendFileOrDirectWrite(
   outputFilePath: string,
   remoteOutputPath: string | undefined,
   startedAtMs: number,
-  okFlag?: boolean,
+  resultOk?: boolean,
 ): Promise<void> {
   if (remoteOutputPath) {
-    const bytes = await ctx.tempFiles.atomicDirectWriteFromFile(outputFilePath, remoteOutputPath);
+    const rechecked = await ctx.pathGuard.resolveWritablePath(remoteOutputPath);
+    if (!rechecked.ok) {
+      throw new HttpRouteError(403, 'FORBIDDEN', rechecked.reason, { remotePath: remoteOutputPath });
+    }
+    const bytes = await ctx.tempFiles.atomicDirectWriteFromFile(outputFilePath, rechecked.path);
     const durationMs = Math.max(0, Date.now() - startedAtMs);
     sendJson(res, 200, {
       writtenDirect: true,
       bytes,
       durationMs,
-      ...(okFlag !== undefined ? { ok: okFlag } : {}),
+      ...(resultOk !== undefined ? { ok: resultOk } : {}),
     });
     return;
   }
 
   const stat = await fs.stat(outputFilePath);
   ctx.metrics.bytesOut += stat.size;
-  res.writeHead(200, {
+  const headers: Record<string, string> = {
     'Content-Type': 'application/octet-stream',
     'Content-Length': String(stat.size),
-  });
+  };
+  if (resultOk !== undefined) {
+    headers['X-IRR-Result-Ok'] = resultOk ? 'true' : 'false';
+  }
+  res.writeHead(200, headers);
   await pipeline(fsSync.createReadStream(outputFilePath), res);
 }
 
@@ -179,8 +213,11 @@ export async function resolveSingleInput<TSchema extends z.ZodTypeAny>(
   req: IncomingMessage,
   ctx: RouteContext,
   optionsSchema: TSchema,
-  opts?: { optionalOptions?: boolean },
+  opts?: { optionalOptions?: boolean; signal?: AbortSignal },
 ): Promise<ResolvedSingleInput<z.output<TSchema>>> {
+  if (opts?.signal?.aborted) {
+    throw opts.signal.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Request aborted');
+  }
   const contentType = (getHeaderString(req, 'content-type') ?? '').toLowerCase();
 
   if (contentType.includes('application/json')) {
@@ -227,7 +264,7 @@ export async function resolveSingleInput<TSchema extends z.ZodTypeAny>(
     throw new HttpRouteError(400, 'BAD_REQUEST', msg);
   }
 
-  const rawRemoteOutput = getHeaderString(req, 'x-irr-remote-output-path');
+  const rawRemoteOutput = decodeRemoteOutputPathHeader(getHeaderString(req, 'x-irr-remote-output-path'));
   const remoteOutputPath = await validateOptionalWritePath(ctx.pathGuard, rawRemoteOutput);
 
   const contentLengthHeader = getHeaderString(req, 'content-length');
@@ -238,9 +275,9 @@ export async function resolveSingleInput<TSchema extends z.ZodTypeAny>(
     }
   }
 
-  const filename = getHeaderString(req, 'x-irr-filename');
+  const filename = decodeFilenameHeader(getHeaderString(req, 'x-irr-filename'));
   const outputExt = getHeaderString(req, 'x-irr-output-ext');
-  const tempHandle = await ctx.tempFiles.receiveStreamToTemp(req, filename);
+  const tempHandle = await ctx.tempFiles.receiveStreamToTemp(req, filename, opts?.signal);
   ctx.metrics.bytesIn += tempHandle.bytes;
 
   return {
@@ -254,6 +291,7 @@ export async function resolveSingleInput<TSchema extends z.ZodTypeAny>(
 
 export function createRequestAbortController(
   req: IncomingMessage,
+  res: ServerResponse,
   timeoutMs: number,
 ): { signal: AbortSignal; cleanup(): void } {
   const controller = new AbortController();
@@ -262,18 +300,25 @@ export function createRequestAbortController(
   }, timeoutMs);
   timer.unref();
 
-  const onClose = () => {
+  const onReqClose = () => {
     if (!req.complete) {
       controller.abort(new HttpRouteError(499, 'CLIENT_CLOSED', 'Client closed connection before request completed'));
     }
   };
-  req.on('close', onClose);
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      controller.abort(new HttpRouteError(499, 'CLIENT_CLOSED', 'Client closed connection before response completed'));
+    }
+  };
+  req.on('close', onReqClose);
+  res.on('close', onResClose);
 
   return {
     signal: controller.signal,
     cleanup() {
       clearTimeout(timer);
-      req.off('close', onClose);
+      req.off('close', onReqClose);
+      res.off('close', onResClose);
     },
   };
 }
@@ -306,33 +351,39 @@ export async function runMediaOp<T>(signal: AbortSignal, fn: () => Promise<T>): 
     throw signal.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Operation aborted');
   }
 
-  let abortHandler: (() => void) | undefined;
-  const abortPromise = new Promise<never>((_, reject) => {
-    abortHandler = () => {
-      reject(signal.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Operation timed out'));
-    };
-    signal.addEventListener('abort', abortHandler, { once: true });
-  });
+  let hasAborted = false;
+  let abortError: unknown;
+  const onAbort = () => {
+    hasAborted = true;
+    abortError = signal.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Operation timed out');
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+
+  const opPromise = Promise.resolve()
+    .then(fn)
+    .catch((err) => {
+      if (err instanceof HttpRouteError || err instanceof RendererBusyError || err instanceof PayloadTooLargeError) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      throw new HttpRouteError(422, 'MEDIA_ERROR', redactText(message), {
+        stderr: extractStderr(err),
+      });
+    });
 
   try {
-    return await Promise.race([
-      Promise.resolve()
-        .then(fn)
-        .catch((err) => {
-          if (err instanceof HttpRouteError || err instanceof RendererBusyError || err instanceof PayloadTooLargeError) {
-            throw err;
-          }
-          const message = err instanceof Error ? err.message : String(err);
-          throw new HttpRouteError(422, 'MEDIA_ERROR', redactText(message), {
-            stderr: extractStderr(err),
-          });
-        }),
-      abortPromise,
-    ]);
-  } finally {
-    if (abortHandler) {
-      signal.removeEventListener('abort', abortHandler);
+    const result = await opPromise.catch((err) => {
+      if (hasAborted || signal.aborted) {
+        throw abortError ?? signal.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Operation timed out');
+      }
+      throw err;
+    });
+    if (hasAborted || signal.aborted) {
+      throw abortError ?? signal.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Operation timed out');
     }
+    return result;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
   }
 }
 
@@ -375,7 +426,7 @@ export function sendRouteError(
 
   ctx.metrics.errorsByStatus[String(statusCode)] = (ctx.metrics.errorsByStatus[String(statusCode)] ?? 0) + 1;
 
-  if (res.writableEnded || res.destroyed) return;
+  if (res.writableEnded || res.destroyed || res.closed) return;
 
   if (!res.headersSent) {
     const headers: Record<string, string> = {
@@ -393,7 +444,7 @@ export function sendRouteError(
     };
     if (stderr) envelope.stderr = redactText(stderr);
     if (retryAfterMs !== undefined) envelope.retryAfterMs = retryAfterMs;
-    if (remotePath) envelope.remotePath = remotePath;
+    if (remotePath) envelope.remotePath = redactText(remotePath);
 
     const buf = Buffer.from(JSON.stringify(envelope), 'utf8');
     headers['Content-Length'] = String(buf.length);

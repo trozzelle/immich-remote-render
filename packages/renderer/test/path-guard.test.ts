@@ -48,6 +48,23 @@ describe('PathGuard', () => {
       expect(
         await writeGuard.resolveWritablePath(path.join(writeRoot, 'escape-dir/out.webp')),
       ).toMatchObject({ ok: false, status: 403 });
+
+      // Dangling symlink at target and dangling symlink as intermediate directory
+      await fs.symlink(path.join(outside, 'does-not-exist.webp'), path.join(writeRoot, 'dangling-target.webp'));
+      await fs.symlink(path.join(outside, 'does-not-exist-dir'), path.join(writeRoot, 'dangling-dir'));
+      expect(
+        await writeGuard.resolveWritablePath(path.join(writeRoot, 'dangling-target.webp')),
+      ).toMatchObject({ ok: false, status: 403, reason: 'Symlinks are not permitted in write target path' });
+      expect(
+        await writeGuard.resolveWritablePath(path.join(writeRoot, 'dangling-dir/out.webp')),
+      ).toMatchObject({ ok: false, status: 403, reason: 'Symlinks are not permitted in write target path' });
+
+      // Symlink inside writeRoot pointing to another dir inside writeRoot
+      await fs.mkdir(path.join(writeRoot, 'real-sub'), { recursive: true });
+      await fs.symlink(path.join(writeRoot, 'real-sub'), path.join(writeRoot, 'internal-link'));
+      expect(
+        await writeGuard.resolveWritablePath(path.join(writeRoot, 'internal-link/out.webp')),
+      ).toMatchObject({ ok: false, status: 403, reason: 'Symlinks are not permitted in write target path' });
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }

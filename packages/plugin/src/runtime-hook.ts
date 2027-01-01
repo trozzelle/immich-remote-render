@@ -1,3 +1,4 @@
+import { BroadcastChannel } from 'node:worker_threads';
 import { loadPluginConfig } from './config.js';
 import {
   PluginRuntime,
@@ -7,9 +8,12 @@ import {
 } from './proxies.js';
 
 const RUNTIME_SYMBOL = Symbol.for('immich-remote-render.PluginRuntime');
+const SHUTDOWN_CHANNEL_SYMBOL = Symbol.for('immich-remote-render.ShutdownChannel');
+const SHUTDOWN_CHANNEL = 'immich-remote-render:shutdown';
 
 type GlobalWithRuntime = typeof globalThis & {
   [RUNTIME_SYMBOL]?: PluginRuntime;
+  [SHUTDOWN_CHANNEL_SYMBOL]?: BroadcastChannel;
 };
 
 type PatchTarget = {
@@ -18,7 +22,22 @@ type PatchTarget = {
   prototype: Record<string, unknown>;
 };
 
+function ensureShutdownListener(): void {
+  const g = globalThis as GlobalWithRuntime;
+  if (g[SHUTDOWN_CHANNEL_SYMBOL]) return;
+
+  const channel = new BroadcastChannel(SHUTDOWN_CHANNEL);
+  channel.unref();
+  channel.onmessage = (event: { data?: unknown }) => {
+    if (event.data === 'shutdown') {
+      shutdownPluginRuntime();
+    }
+  };
+  g[SHUTDOWN_CHANNEL_SYMBOL] = channel;
+}
+
 export function getOrCreatePluginRuntime(): PluginRuntime {
+  ensureShutdownListener();
   const g = globalThis as GlobalWithRuntime;
   if (!g[RUNTIME_SYMBOL]) {
     const config = loadPluginConfig(process.env, process.argv);
@@ -36,6 +55,11 @@ export function shutdownPluginRuntime(): void {
   const runtime = g[RUNTIME_SYMBOL];
   if (runtime) {
     runtime.stop();
+  }
+  const channel = g[SHUTDOWN_CHANNEL_SYMBOL];
+  if (channel) {
+    channel.close();
+    delete g[SHUTDOWN_CHANNEL_SYMBOL];
   }
 }
 

@@ -5,6 +5,8 @@ import {
   SessionThumbnailBodySchema,
 } from '@immich-remote-render/protocol';
 import { z } from 'zod';
+import type { BitmapHandle } from '../executor.js';
+import type { SessionLease } from '../sessions.js';
 import {
   createRequestAbortController,
   HttpRouteError,
@@ -26,11 +28,11 @@ export async function handleImageSessionCreate(
   res: ServerResponse,
   ctx: RouteContext,
 ): Promise<void> {
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
   let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, DecodeImageOptionsSchema, { optionalOptions: true });
+    const input = await resolveSingleInput(req, ctx, DecodeImageOptionsSchema, { optionalOptions: true, signal });
     cleanupInput = input.cleanup;
 
     const bitmap = await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>
@@ -66,17 +68,19 @@ export async function handleImageSessionThumbnail(
   sessionId: string,
 ): Promise<void> {
   const startedAtMs = Date.now();
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
   let cleanupOutput: (() => Promise<void>) | undefined;
+  let lease: SessionLease<BitmapHandle> | undefined;
 
   try {
     const body = await readJsonBody(req, SessionThumbnailBodySchema);
     const remoteOutputPath = await validateOptionalWritePath(ctx.pathGuard, body.remoteOutputPath);
 
-    const bitmap = ctx.sessions.get(sessionId);
-    if (!bitmap) {
+    lease = ctx.sessions.acquire(sessionId);
+    if (!lease) {
       throw new HttpRouteError(404, 'SESSION_NOT_FOUND', `Image session not found or expired: ${sessionId}`);
     }
+    const bitmap = lease.bitmap;
 
     const formatExt = typeof body.options.format === 'string' ? `.${body.options.format}` : '.webp';
     const outHandle = ctx.tempFiles.reserveTempFile(body.outputExt ?? formatExt, '.out');
@@ -89,6 +93,7 @@ export async function handleImageSessionThumbnail(
     await sendFileOrDirectWrite(res, ctx, outHandle.path, remoteOutputPath, startedAtMs);
   } finally {
     cleanupTimer();
+    lease?.release();
     await cleanupOutput?.().catch(() => {});
   }
 }
@@ -99,14 +104,16 @@ export async function handleImageSessionThumbhash(
   ctx: RouteContext,
   sessionId: string,
 ): Promise<void> {
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
+  let lease: SessionLease<BitmapHandle> | undefined;
 
   try {
     const options = await readJsonBody(req, GenerateThumbhashOptionsSchema);
-    const bitmap = ctx.sessions.get(sessionId);
-    if (!bitmap) {
+    lease = ctx.sessions.acquire(sessionId);
+    if (!lease) {
       throw new HttpRouteError(404, 'SESSION_NOT_FOUND', `Image session not found or expired: ${sessionId}`);
     }
+    const bitmap = lease.bitmap;
 
     const hashBuffer = await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>
       runMediaOp(signal, () => ctx.executor.generateThumbhash(bitmap, options)),
@@ -115,6 +122,7 @@ export async function handleImageSessionThumbhash(
     sendBinaryBuffer(res, ctx, hashBuffer);
   } finally {
     cleanupTimer();
+    lease?.release();
   }
 }
 
@@ -125,11 +133,11 @@ export function handleImageSessionDelete(res: ServerResponse, ctx: RouteContext,
 }
 
 export async function handleImageMetadata(req: IncomingMessage, res: ServerResponse, ctx: RouteContext): Promise<void> {
-  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, ctx.config.requestTimeoutMs);
+  const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.requestTimeoutMs);
   let cleanupInput: (() => Promise<void>) | undefined;
 
   try {
-    const input = await resolveSingleInput(req, ctx, EmptyOptionsSchema, { optionalOptions: true });
+    const input = await resolveSingleInput(req, ctx, EmptyOptionsSchema, { optionalOptions: true, signal });
     cleanupInput = input.cleanup;
 
     const dims = await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>

@@ -7,9 +7,17 @@ export interface SessionRegistryOptions {
   sweepIntervalMs?: number;
 }
 
+export interface SessionLease<T> {
+  bitmap: T;
+  release(): void;
+}
+
 interface SessionEntry<T> {
   value: T;
   expiresAtMs: number;
+  inUse: number;
+  pendingDispose: boolean;
+  disposed: boolean;
 }
 
 export class SessionRegistry<T extends { close(): void }> {
@@ -34,7 +42,13 @@ export class SessionRegistry<T extends { close(): void }> {
 
     const sessionId = crypto.randomUUID();
     const expiresAtMs = Date.now() + this.ttlMs;
-    this.sessions.set(sessionId, { value: bitmap, expiresAtMs });
+    this.sessions.set(sessionId, {
+      value: bitmap,
+      expiresAtMs,
+      inUse: 0,
+      pendingDispose: false,
+      disposed: false,
+    });
     return {
       sessionId,
       expiresAt: new Date(expiresAtMs).toISOString(),
@@ -43,16 +57,11 @@ export class SessionRegistry<T extends { close(): void }> {
 
   get(sessionId: string): T | undefined {
     const entry = this.sessions.get(sessionId);
-    if (!entry) return undefined;
+    if (!entry || entry.pendingDispose) return undefined;
 
     const now = Date.now();
     if (entry.expiresAtMs <= now) {
-      this.sessions.delete(sessionId);
-      try {
-        entry.value.close();
-      } catch {
-        // Ignore disposal errors during lazy TTL eviction.
-      }
+      this.evictEntry(sessionId, entry);
       return undefined;
     }
 
@@ -60,15 +69,37 @@ export class SessionRegistry<T extends { close(): void }> {
     return entry.value;
   }
 
+  acquire(sessionId: string): SessionLease<T> | undefined {
+    const entry = this.sessions.get(sessionId);
+    if (!entry || entry.pendingDispose) return undefined;
+
+    const now = Date.now();
+    if (entry.expiresAtMs <= now) {
+      this.evictEntry(sessionId, entry);
+      return undefined;
+    }
+
+    entry.expiresAtMs = now + this.ttlMs;
+    entry.inUse += 1;
+
+    let released = false;
+    return {
+      bitmap: entry.value,
+      release: () => {
+        if (released) return;
+        released = true;
+        entry.inUse = Math.max(0, entry.inUse - 1);
+        if (entry.inUse === 0 && entry.pendingDispose) {
+          this.closeEntry(entry);
+        }
+      },
+    };
+  }
+
   delete(sessionId: string): boolean {
     const entry = this.sessions.get(sessionId);
     if (!entry) return false;
-    this.sessions.delete(sessionId);
-    try {
-      entry.value.close();
-    } catch {
-      // Ignore disposal errors on explicit delete.
-    }
+    this.evictEntry(sessionId, entry);
     return true;
   }
 
@@ -78,12 +109,7 @@ export class SessionRegistry<T extends { close(): void }> {
       this.sweepTimer = undefined;
     }
     for (const [id, entry] of this.sessions.entries()) {
-      this.sessions.delete(id);
-      try {
-        entry.value.close();
-      } catch {
-        // Ignore disposal errors on shutdown.
-      }
+      this.evictEntry(id, entry);
     }
   }
 
@@ -98,13 +124,27 @@ export class SessionRegistry<T extends { close(): void }> {
     const now = Date.now();
     for (const [id, entry] of this.sessions.entries()) {
       if (entry.expiresAtMs <= now) {
-        this.sessions.delete(id);
-        try {
-          entry.value.close();
-        } catch {
-          // Ignore disposal errors during background TTL sweep.
-        }
+        this.evictEntry(id, entry);
       }
+    }
+  }
+
+  private evictEntry(id: string, entry: SessionEntry<T>): void {
+    this.sessions.delete(id);
+    if (entry.inUse > 0) {
+      entry.pendingDispose = true;
+      return;
+    }
+    this.closeEntry(entry);
+  }
+
+  private closeEntry(entry: SessionEntry<T>): void {
+    if (entry.disposed) return;
+    entry.disposed = true;
+    try {
+      entry.value.close();
+    } catch {
+      // Ignore disposal errors.
     }
   }
 }

@@ -1,0 +1,21 @@
+# Drop-in Docker Compose override for a stock Immich compose stack.
+# Usage:
+#   docker compose -f docker-compose.yml -f compose.immich-override.yml up -d
+#
+# Mount the built `dist/plugin/` directory read-only into `immich-server`.
+services:
+  immich-server:
+    volumes:
+      - ./plugin:/opt/immich-remote-render:ro
+    environment:
+      NODE_OPTIONS: --import /opt/immich-remote-render/register.mjs
+      IMMICH_REMOTE_RENDER_URLS: ${IMMICH_REMOTE_RENDER_URLS:?Set IMMICH_REMOTE_RENDER_URLS}
+      IMMICH_REMOTE_RENDER_API_KEY: ${IMMICH_REMOTE_RENDER_API_KEY:?Set IMMICH_REMOTE_RENDER_API_KEY}
+      IMMICH_REMOTE_RENDER_OFFLINE_POLICY: ${IMMICH_REMOTE_RENDER_OFFLINE_POLICY:-wait}
+      # Optional per-domain overrides (unset inherits IMMICH_REMOTE_RENDER_OFFLINE_POLICY):
+      # IMMICH_REMOTE_RENDER_POLICY_VIDEO: wait
+      # IMMICH_REMOTE_RENDER_POLICY_THUMBNAIL: fallback
+      # IMMICH_REMOTE_RENDER_POLICY_METADATA: fallback
+      # Optional shared-mount fast path:
+      # IMMICH_REMOTE_RENDER_PATH_MAPPINGS: /data=/mnt/immich-data
+      # IMMICH_REMOTE_RENDER_WRITE_DIRECT: 'false'

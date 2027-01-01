@@ -1,0 +1,29 @@
+{
+  "name": "immich-remote-render",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run typecheck && node scripts/build-bundles.mjs",
+    "typecheck": "tsc -b packages/protocol packages/plugin packages/renderer",
+    "test": "vitest run",
+    "test:unit": "vitest run packages/*/test",
+    "test:contract": "vitest run test/contract",
+    "test:integration": "vitest run test/integration",
+    "clean": "rm -rf dist packages/*/dist packages/*/*.tsbuildinfo"
+  },
+  "devDependencies": {
+    "@types/busboy": "^1.5.4",
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

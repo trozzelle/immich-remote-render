@@ -1,11 +1,18 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   type FfmpegCommandLike,
+  installCancellableFluentFfprobe,
   parseFfprobeIniOutput,
+  type ProbeRunContext,
   runCancellableChildProcess,
   runCancellableFfmpegCommand,
+  runManagedFfmpegPass,
 } from '../src/subprocess.js';
 
 function isPidAlive(pid: number): boolean {
@@ -153,5 +160,63 @@ describe('renderer subprocess cancellation', () => {
       bit_rate: 4000000,
       tags: { major_brand: 'isom' },
     });
+  });
+
+  it('kills and awaits auxiliary debug-mode cmd.ffprobe() processes on both abort and early ffmpeg exit', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'irr-aux-probe-'));
+    const pidFile = path.join(tmpDir, 'probe.pid');
+    const fakeFfprobePath = path.join(tmpDir, 'fake-ffprobe.sh');
+    await fs.writeFile(
+      fakeFfprobePath,
+      [
+        '#!/bin/sh',
+        `exec "${process.execPath}" -e 'const fs=require("node:fs"); process.on("SIGTERM",()=>{}); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(()=>{}, 1000);'`,
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const store = new AsyncLocalStorage<ProbeRunContext>();
+    class FakeFluentFfmpeg extends EventEmitter implements FfmpegCommandLike {
+      ffmpegProc?: ChildProcess;
+      _currentInput = { source: '/tmp/sample.mp4', isStream: false };
+      ffprobe(_cb: (err: Error | null, data?: unknown) => void): void {
+        throw new Error('unpatched ffprobe should not be called');
+      }
+      kill(sig: string): this {
+        this.ffmpegProc?.kill(sig as NodeJS.Signals);
+        return this;
+      }
+      run(): void {
+        // Simulate fluent-ffmpeg launching a parallel instance-level cmd.ffprobe() when progress listeners exist
+        this.ffprobe(() => {});
+        const proc = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 60);'], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        this.ffmpegProc = proc;
+        this.emit('start', 'ffmpeg fake');
+        proc.once('close', (code) => {
+          if (code === 0) this.emit('end');
+          else this.emit('error', new Error(`exit ${code}`));
+        });
+      }
+    }
+
+    try {
+      expect(installCancellableFluentFfprobe(FakeFluentFfmpeg as unknown as { prototype: Record<string, unknown> }, store)).toBe(true);
+
+      // Even when ffmpeg finishes cleanly before the hung auxiliary probe,
+      // runManagedFfmpegPass must kill and await the auxiliary probe before resolving!
+      const ac = new AbortController();
+      await runManagedFfmpegPass(store, () => new FakeFluentFfmpeg(), ac.signal, {
+        killGraceMs: 50,
+        ffprobeCommand: fakeFfprobePath,
+      });
+
+      const recordedPid = Number.parseInt((await fs.readFile(pidFile, 'utf8')).trim(), 10);
+      expect(recordedPid).toBeGreaterThan(0);
+      expect(isPidAlive(recordedPid)).toBe(false);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

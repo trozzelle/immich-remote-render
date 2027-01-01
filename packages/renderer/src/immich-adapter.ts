@@ -18,9 +18,11 @@ import type { BitmapHandle, MediaExecutor } from './executor.js';
 import { createImmichLoggerAdapter, type StructuredLogger } from './logger.js';
 import {
   type FfmpegCommandLike,
-  parseFfprobeIniOutput,
+  type FluentFfmpegLike,
+  installCancellableFluentFfprobe,
+  type ProbeRunContext,
   runCancellableChildProcess,
-  runCancellableFfmpegCommand,
+  runManagedFfmpegPass,
 } from './subprocess.js';
 
 interface FfmpegChainableCommand extends FfmpegCommandLike {
@@ -161,51 +163,14 @@ export async function createImmichRuntimeExecutor(
   const metadataRepo = new metadataMod.MetadataRepository(immichLogger);
   const getVideoInterfacesFn = await loadStorageCoreAdapter(immichServerDistDir, immichLogger, logger);
 
-  // Scope per-request AbortSignal into fluent-ffmpeg's ffprobe so mediaRepo.probe() keeps
-  // 100% of Immich's exact VideoInfo mapping while still terminating hung ffprobe processes.
-  const probeSignalStore = new AsyncLocalStorage<AbortSignal>();
+  // Scope per-request AbortSignal + auxiliary probe tracking into fluent-ffmpeg's
+  // prototype.ffprobe (backing BOTH static ffmpeg.ffprobe() AND debug-mode
+  // instance cmd.ffprobe() progress probes).
+  const probeContextStore = new AsyncLocalStorage<ProbeRunContext>();
   try {
     const req = createRequire(path.join(immichServerDistDir, 'package.json'));
-    const ffmpegMod = req('fluent-ffmpeg') as {
-      ffprobe?: (...args: unknown[]) => void;
-    };
-    if (typeof ffmpegMod?.ffprobe === 'function') {
-      const origFfprobe = ffmpegMod.ffprobe.bind(ffmpegMod);
-      ffmpegMod.ffprobe = (...args: unknown[]) => {
-        const signal = probeSignalStore.getStore();
-        if (!signal) {
-          return origFfprobe(...args);
-        }
-        const cb = args[args.length - 1] as ((err: Error | null, data?: unknown) => void) | undefined;
-        const input = args[0];
-        const extraOpts = Array.isArray(args[1]) ? (args[1] as string[]) : [];
-        if (typeof input !== 'string' || typeof cb !== 'function') {
-          return origFfprobe(...args);
-        }
-        void runCancellableChildProcess(
-          process.env.FFPROBE_PATH || 'ffprobe',
-          ['-show_streams', '-show_format', ...extraOpts, input],
-          { signal },
-        )
-          .then((res) => {
-            if (res.aborted) {
-              cb(Object.assign(new Error('ffprobe aborted'), { name: 'AbortError' }));
-              return;
-            }
-            if (res.code !== 0) {
-              const errMsg = res.signalCode
-                ? `ffprobe was killed with signal ${res.signalCode}`
-                : `ffprobe exited with code ${res.code}`;
-              cb(new Error(res.stderr ? `${errMsg}\n${res.stderr}` : errMsg));
-              return;
-            }
-            cb(null, parseFfprobeIniOutput(res.stdout));
-          })
-          .catch((err) => {
-            cb(err instanceof Error ? err : new Error(String(err)));
-          });
-      };
-    }
+    const ffmpegMod = req('fluent-ffmpeg') as FluentFfmpegLike;
+    installCancellableFluentFfprobe(ffmpegMod, probeContextStore);
   } catch {
     // Fallback to stock mediaRepo.probe when fluent-ffmpeg cannot be resolved.
   }
@@ -217,6 +182,9 @@ export async function createImmichRuntimeExecutor(
         : Object.assign(new Error('Operation aborted'), { name: 'AbortError' });
     }
   };
+
+  const runFfmpegPass = (createCmd: () => FfmpegChainableCommand, signal?: AbortSignal): Promise<void> =>
+    runManagedFfmpegPass(probeContextStore, createCmd, signal);
 
   const transcodeWithSignal = async (
     inputPath: string,
@@ -238,10 +206,7 @@ export async function createImmichRuntimeExecutor(
     };
 
     if (!normalized.twoPass) {
-      await runCancellableFfmpegCommand(
-        () => mediaRepo.configureFfmpegCall!(inputPath, output, normalized),
-        signal,
-      );
+      await runFfmpegPass(() => mediaRepo.configureFfmpegCall!(inputPath, output, normalized), signal);
       return;
     }
 
@@ -255,7 +220,7 @@ export async function createImmichRuntimeExecutor(
     };
 
     try {
-      await runCancellableFfmpegCommand(
+      await runFfmpegPass(
         () =>
           mediaRepo
             .configureFfmpegCall!(inputPath, '/dev/null', normalized)
@@ -265,7 +230,7 @@ export async function createImmichRuntimeExecutor(
         signal,
       );
       assertNotAborted(signal);
-      await runCancellableFfmpegCommand(
+      await runFfmpegPass(
         () =>
           mediaRepo
             .configureFfmpegCall!(inputPath, output, normalized)
@@ -394,12 +359,19 @@ export async function createImmichRuntimeExecutor(
       );
       return Buffer.concat(chunks);
     },
-    probe(inputPath, options, signal) {
+    async probe(inputPath, options, signal) {
       assertNotAborted(signal);
-      if (signal) {
-        return probeSignalStore.run(signal, () => mediaRepo.probe(inputPath, options));
+      if (!signal) {
+        return mediaRepo.probe(inputPath, options);
       }
-      return mediaRepo.probe(inputPath, options);
+      const pendingProbes = new Set<Promise<void>>();
+      try {
+        return await probeContextStore.run({ signal, pendingProbes }, () => mediaRepo.probe(inputPath, options));
+      } finally {
+        if (pendingProbes.size > 0) {
+          await Promise.allSettled(pendingProbes);
+        }
+      }
     },
     probePackets(inputPath, options, signal) {
       return probePacketsWithSignal(inputPath, options.streamIndex, signal);

@@ -1,3 +1,4 @@
+import type { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, type ChildProcess } from 'node:child_process';
 
 export const DEFAULT_KILL_GRACE_MS = 3_000;
@@ -309,4 +310,146 @@ export function parseFfprobeIniOutput(out: string): ParsedFfprobeData {
     normalizeLegacyKeys(stream);
   }
   return data;
+}
+
+export interface ProbeRunContext {
+  signal: AbortSignal;
+  pendingProbes: Set<Promise<void>>;
+  killGraceMs?: number;
+  ffprobeCommand?: string;
+}
+
+export interface FluentFfmpegLike {
+  prototype?: {
+    ffprobe?: (
+      this: {
+        _currentInput?: { source?: unknown; isStream?: boolean };
+        _inputs?: Array<{ source?: unknown; isStream?: boolean }>;
+      },
+      ...args: unknown[]
+    ) => void;
+  };
+}
+
+/**
+ * Patches fluent-ffmpeg's FfmpegCommand.prototype.ffprobe (backing both static
+ * ffmpeg.ffprobe() and debug-mode instance cmd.ffprobe() progress probes) so
+ * every ffprobe child process runs under the active request AbortSignal and is
+ * tracked in pendingProbes for awaited teardown.
+ */
+export function installCancellableFluentFfprobe(
+  ffmpegMod: FluentFfmpegLike | undefined,
+  probeContextStore: AsyncLocalStorage<ProbeRunContext>,
+): boolean {
+  const origProtoFfprobe = ffmpegMod?.prototype?.ffprobe;
+  if (typeof origProtoFfprobe !== 'function' || !ffmpegMod?.prototype) {
+    return false;
+  }
+
+  ffmpegMod.prototype.ffprobe = function (...args: unknown[]) {
+    const probeCtx = probeContextStore.getStore();
+    if (!probeCtx) {
+      return origProtoFfprobe.apply(this, args);
+    }
+
+    const cb = args[args.length - 1] as ((err: Error | null, data?: unknown) => void) | undefined;
+    if (typeof cb !== 'function') {
+      return origProtoFfprobe.apply(this, args);
+    }
+
+    let index: number | null = null;
+    let extraOpts: string[] = [];
+    if (args.length === 3) {
+      index = typeof args[0] === 'number' ? args[0] : null;
+      extraOpts = Array.isArray(args[1]) ? (args[1] as string[]) : [];
+    } else if (args.length === 2) {
+      if (typeof args[0] === 'number') {
+        index = args[0];
+      } else if (Array.isArray(args[0])) {
+        extraOpts = args[0] as string[];
+      }
+    }
+
+    const input = index === null ? this._currentInput : this._inputs?.[index];
+    if (!input || input.isStream || typeof input.source !== 'string') {
+      return origProtoFfprobe.apply(this, args);
+    }
+
+    let settled = false;
+    const done = (err: Error | null, data?: unknown) => {
+      if (settled) return;
+      settled = true;
+      cb(err, data);
+    };
+
+    const ffprobeCmd = probeCtx.ffprobeCommand ?? (process.env.FFPROBE_PATH || 'ffprobe');
+    const probePromise = runCancellableChildProcess(
+      ffprobeCmd,
+      ['-show_streams', '-show_format', ...extraOpts, input.source],
+      {
+        signal: probeCtx.signal,
+        killGraceMs: probeCtx.killGraceMs,
+      },
+    )
+      .then((res) => {
+        if (res.aborted) {
+          done(Object.assign(new Error('ffprobe aborted'), { name: 'AbortError' }));
+          return;
+        }
+        if (res.code !== 0) {
+          const errMsg = res.signalCode
+            ? `ffprobe was killed with signal ${res.signalCode}`
+            : `ffprobe exited with code ${res.code}`;
+          done(new Error(res.stderr ? `${errMsg}\n${res.stderr}` : errMsg));
+          return;
+        }
+        done(null, parseFfprobeIniOutput(res.stdout));
+      })
+      .catch((err) => {
+        done(err instanceof Error ? err : new Error(String(err)));
+      })
+      .finally(() => {
+        probeCtx.pendingProbes.delete(probePromise);
+      });
+
+    probeCtx.pendingProbes.add(probePromise);
+  };
+
+  return true;
+}
+
+export async function runManagedFfmpegPass(
+  probeContextStore: AsyncLocalStorage<ProbeRunContext>,
+  createCmd: () => FfmpegCommandLike,
+  signal?: AbortSignal,
+  options?: { killGraceMs?: number; ffprobeCommand?: string },
+): Promise<void> {
+  const passAbort = new AbortController();
+  const pendingProbes = new Set<Promise<void>>();
+  const onParentAbort = () => passAbort.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) {
+      passAbort.abort(signal.reason);
+    } else {
+      signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  try {
+    await probeContextStore.run(
+      {
+        signal: passAbort.signal,
+        pendingProbes,
+        killGraceMs: options?.killGraceMs,
+        ffprobeCommand: options?.ffprobeCommand,
+      },
+      () => runCancellableFfmpegCommand(createCmd, passAbort.signal, options?.killGraceMs),
+    );
+  } finally {
+    passAbort.abort();
+    if (pendingProbes.size > 0) {
+      await Promise.allSettled(pendingProbes);
+    }
+    signal?.removeEventListener('abort', onParentAbort);
+  }
 }

@@ -648,21 +648,25 @@ export function patchStorageCore(StorageCoreClass: AnyConstructor, runtime: Plug
     const resolveActive = (): { interfaces: VideoInterfacesShape; isProxy: boolean } => {
       const videoPolicy = runtime.policyGate.getPolicy('video');
       if (videoPolicy !== 'local') {
-        const caps =
-          videoPolicy === 'wait'
-            ? runtime.health.getCapabilities() ?? runtime.health.getLastKnownCapabilities()
-            : runtime.health.getCapabilities();
-        if (caps) {
-          return { interfaces: caps.videoInterfaces, isProxy: false };
+        const liveCaps = runtime.health.getCapabilities();
+        if (liveCaps) {
+          return { interfaces: liveCaps.videoInterfaces, isProxy: false };
         }
-        // When no remote renderer is currently healthy under wait or fallback, expose a proxy
-        // seeded with local DRI devices (or ['renderD128'] on GPU-less hosts) whose .includes()
-        // matches any explicit renderD<N>. This prevents Immich's VAAPI/QSV pre-check from
-        // throwing before entering its transcode() try/catch fallback block (and our wait gate).
+        // When no live remote renderer is healthy under wait or fallback, always expose the
+        // offline DRI proxy (seeded from cached remote devices under wait when non-empty, else
+        // local devices, else ['renderD128']) whose .includes() matches any renderD<N>.
+        // This guarantees Immich's VAAPI/QSV pre-check reaches our patched transcode() gate
+        // even after an outage when cached or local DRI is empty or lacks an explicit renderD<N>.
+        const cachedCaps = videoPolicy === 'wait' ? runtime.health.getLastKnownCapabilities() : null;
+        const seedDri =
+          cachedCaps && cachedCaps.videoInterfaces.dri.length > 0
+            ? cachedCaps.videoInterfaces.dri
+            : localFallback.dri;
+        const mali = cachedCaps ? cachedCaps.videoInterfaces.mali : localFallback.mali;
         return {
           interfaces: {
-            dri: createOfflineDriProxy(localFallback.dri),
-            mali: localFallback.mali,
+            dri: createOfflineDriProxy(seedDri),
+            mali,
           },
           isProxy: true,
         };

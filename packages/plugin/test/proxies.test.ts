@@ -102,6 +102,43 @@ describe('PluginRuntime and StorageCore proxies', () => {
       expect(interfaces.dri.includes('renderD128')).toBe(true);
       expect(interfaces.dri.includes('renderD129')).toBe(true);
       expect(interfaces.mali).toBe(false);
+
+      // Post-outage with empty cached DRI (e.g. CPU-only renderer went offline)
+      const stateMap = (runtime.health as unknown as {
+        states: Map<string, { healthy: boolean; everHealthy: boolean; consecutiveFailures: number; capabilities?: unknown }>;
+      }).states;
+      const state = stateMap.get('http://r1:3004')!;
+      state.healthy = true;
+      state.everHealthy = true;
+      state.capabilities = {
+        immichVersion: '4.0.1',
+        protocolVersion: PROTOCOL_VERSION,
+        videoInterfaces: { dri: [], mali: false },
+        allowedRoots: [],
+        allowedWriteRoots: [],
+        limits: { maxVideoConcurrency: 2, maxImageConcurrency: 4, maxMetadataConcurrency: 4, maxSessions: 64 },
+      };
+      // Live online CPU-only renderer reports its exact empty DRI
+      expect(interfaces.dri).toEqual([]);
+      // Once it trips offline, offline proxy re-engages so VAAPI/QSV reaches policy gate
+      runtime.health.markFailure('http://r1:3004', true);
+      expect(interfaces.dri).toEqual(['renderD128']);
+      expect(interfaces.dri.includes('renderD129')).toBe(true);
+
+      // Post-outage with mismatched cached DRI (cached renderD128, user configured renderD129)
+      state.healthy = true;
+      state.capabilities = {
+        immichVersion: '4.0.1',
+        protocolVersion: PROTOCOL_VERSION,
+        videoInterfaces: { dri: ['renderD128'], mali: false },
+        allowedRoots: [],
+        allowedWriteRoots: [],
+        limits: { maxVideoConcurrency: 2, maxImageConcurrency: 4, maxMetadataConcurrency: 4, maxSessions: 64 },
+      };
+      runtime.health.markFailure('http://r1:3004', true);
+      expect(interfaces.dri).toEqual(['renderD128']);
+      expect(interfaces.dri.includes('renderD129')).toBe(true);
+
       runtime.stop();
     }
 

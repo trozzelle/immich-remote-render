@@ -341,6 +341,9 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
         return new RemoteBitmap({
           sessionId: opened.sessionId,
           rendererUrl: url,
+          width: opened.width,
+          height: opened.height,
+          isTransparent: opened.isTransparent,
           fallbackInput: input,
           fallbackOptions: options,
           closeRemote: (u, id) => runtime.httpClient.closeImageSession(u, id),

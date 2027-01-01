@@ -316,15 +316,17 @@ export async function runMediaOp<T>(signal: AbortSignal, fn: () => Promise<T>): 
 
   try {
     return await Promise.race([
-      fn().catch((err) => {
-        if (err instanceof HttpRouteError || err instanceof RendererBusyError || err instanceof PayloadTooLargeError) {
-          throw err;
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        throw new HttpRouteError(422, 'MEDIA_ERROR', redactText(message), {
-          stderr: extractStderr(err),
-        });
-      }),
+      Promise.resolve()
+        .then(fn)
+        .catch((err) => {
+          if (err instanceof HttpRouteError || err instanceof RendererBusyError || err instanceof PayloadTooLargeError) {
+            throw err;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          throw new HttpRouteError(422, 'MEDIA_ERROR', redactText(message), {
+            stderr: extractStderr(err),
+          });
+        }),
       abortPromise,
     ]);
   } finally {

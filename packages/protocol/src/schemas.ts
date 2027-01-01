@@ -58,6 +58,13 @@ export const TranscodeOptionsSchema = z
     inputOptions: z.array(z.string()),
     outputOptions: z.array(z.string()),
     twoPass: z.boolean().optional().default(false),
+    progress: z
+      .object({
+        frameCount: z.number(),
+        percentInterval: z.number(),
+      })
+      .optional()
+      .default({ frameCount: 0, percentInterval: 10 }),
   })
   .passthrough();
 export type TranscodeOptions = z.infer<typeof TranscodeOptionsSchema>;
@@ -132,6 +139,9 @@ export type SessionThumbnailBody = z.infer<typeof SessionThumbnailBodySchema>;
 export const SessionOpenResponseSchema = z.object({
   sessionId: z.string().min(1),
   expiresAt: z.string().min(1),
+  width: z.number().int().nonnegative().optional(),
+  height: z.number().int().nonnegative().optional(),
+  isTransparent: z.boolean().optional(),
 });
 export type SessionOpenResponse = z.infer<typeof SessionOpenResponseSchema>;
 

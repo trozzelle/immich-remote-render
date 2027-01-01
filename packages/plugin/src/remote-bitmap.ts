@@ -13,6 +13,9 @@ export interface RemoteSessionHandle {
 export interface RemoteBitmapOptions {
   sessionId: string;
   rendererUrl: string;
+  width?: number;
+  height?: number;
+  isTransparent?: boolean;
   fallbackInput: string | Buffer;
   fallbackOptions?: Record<string, unknown>;
   closeRemote: (rendererUrl: string, sessionId: string) => Promise<void>;
@@ -22,6 +25,9 @@ export class RemoteBitmap {
   readonly [REMOTE_BITMAP_SYMBOL] = true;
   sessionId: string;
   rendererUrl: string;
+  readonly width?: number;
+  readonly height?: number;
+  readonly isTransparent?: boolean;
   readonly fallbackInput: string | Buffer;
   readonly fallbackOptions?: Record<string, unknown>;
   localBitmap?: LocalBitmapLike;
@@ -34,6 +40,9 @@ export class RemoteBitmap {
   constructor(options: RemoteBitmapOptions) {
     this.sessionId = options.sessionId;
     this.rendererUrl = options.rendererUrl;
+    this.width = options.width;
+    this.height = options.height;
+    this.isTransparent = options.isTransparent;
     this.fallbackInput = options.fallbackInput;
     this.fallbackOptions = options.fallbackOptions;
     this.closeRemote = options.closeRemote;

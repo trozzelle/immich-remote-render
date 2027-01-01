@@ -17,7 +17,10 @@ describe('protocol schemas & option header encoding', () => {
     const encoded = encodeOptionsHeader(opts);
     expect(encoded).not.toContain('+');
     expect(encoded).not.toContain('/');
-    expect(decodeOptionsHeader(encoded, TranscodeOptionsSchema)).toEqual(opts);
+    expect(decodeOptionsHeader(encoded, TranscodeOptionsSchema)).toEqual({
+      ...opts,
+      progress: { frameCount: 0, percentInterval: 10 },
+    });
   });
 
   it('rejects malformed option headers', () => {

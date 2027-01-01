@@ -39,7 +39,12 @@ export async function handleImageSessionCreate(
 
     try {
       const session = ctx.sessions.create(bitmap);
-      sendJson(res, 201, session);
+      sendJson(res, 201, {
+        ...session,
+        ...(typeof bitmap.width === 'number' ? { width: bitmap.width } : {}),
+        ...(typeof bitmap.height === 'number' ? { height: bitmap.height } : {}),
+        ...(typeof bitmap.isTransparent === 'boolean' ? { isTransparent: bitmap.isTransparent } : {}),
+      });
     } catch (error) {
       try {
         bitmap.close();

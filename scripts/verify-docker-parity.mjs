@@ -147,12 +147,16 @@ async function main() {
         ...authHeaders,
         'Content-Type': 'application/octet-stream',
         'X-IRR-Filename': 'test-photo.jpg',
-        'X-IRR-Options': encodeOptionsHeader({}),
+        'X-IRR-Options': encodeOptionsHeader({ profile: 'srgb', strict: true }),
       },
       body: photoBytes,
     });
     if (openRes.status !== 201) throw new Error(`/v1/image/sessions failed: ${openRes.status} ${await openRes.text()}`);
-    const { sessionId } = await openRes.json();
+    const opened = await openRes.json();
+    const { sessionId } = opened;
+    if (opened.width !== 320 || opened.height !== 240 || typeof opened.isTransparent !== 'boolean') {
+      throw new Error(`Missing bitmap metadata on session create: ${JSON.stringify(opened)}`);
+    }
 
     const [hashRes, thumbRes] = await Promise.all([
       fetch(`${baseUrl}/v1/image/sessions/${sessionId}/thumbhash`, {
@@ -164,7 +168,7 @@ async function main() {
         method: 'POST',
         headers: { ...authHeaders, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          options: { size: 150, format: 'webp', quality: 80, colorspace: 'srgb' },
+          options: { size: 150, format: 'webp', quality: 80, effort: 'medium', progressive: false, decodingTier: 0 },
           outputExt: '.webp',
         }),
       }),
@@ -226,6 +230,7 @@ async function main() {
           inputOptions: [],
           outputOptions: ['-vframes', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg'],
           twoPass: false,
+          progress: { frameCount: 1, percentInterval: 10 },
         }),
       },
       body: videoBytes,
@@ -248,6 +253,7 @@ async function main() {
           inputOptions: [],
           outputOptions: ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28', '-movflags', '+faststart'],
           twoPass: false,
+          progress: { frameCount: 24, percentInterval: 10 },
         }),
       },
       body: videoBytes,

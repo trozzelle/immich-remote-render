@@ -96,8 +96,16 @@ export async function createRendererServer(deps: RendererServerDeps): Promise<Re
     const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
     const pathname = parsedUrl.pathname;
 
+    const normalizedPath = SESSION_THUMBNAIL_RE.test(pathname)
+      ? '/v1/image/sessions/:id/thumbnail'
+      : SESSION_THUMBHASH_RE.test(pathname)
+        ? '/v1/image/sessions/:id/thumbhash'
+        : SESSION_ITEM_RE.test(pathname)
+          ? '/v1/image/sessions/:id'
+          : pathname;
+
     metrics.requestsTotal += 1;
-    const routeKey = `${method} ${pathname}`;
+    const routeKey = `${method} ${normalizedPath}`;
     metrics.requestsByRoute[routeKey] = (metrics.requestsByRoute[routeKey] ?? 0) + 1;
 
     // Public endpoints

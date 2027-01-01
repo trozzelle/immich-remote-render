@@ -10,6 +10,9 @@ import type {
 } from '@immich-remote-render/protocol';
 
 export interface BitmapHandle {
+  readonly width?: number;
+  readonly height?: number;
+  readonly isTransparent?: boolean;
   close(): void;
   [Symbol.dispose]?(): void;
 }

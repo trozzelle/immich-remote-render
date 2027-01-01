@@ -308,10 +308,10 @@ export class TempFileManager {
         }
       }
 
-      await verifyParentIdentity();
       if (options?.verifyContained) {
         await options.verifyContained(parentDir);
       }
+      await verifyParentIdentity();
       // Synchronous cancellation check immediately before atomic rename publication.
       if (signal?.aborted) {
         throw signal.reason ?? new Error('Direct write aborted before publish');

@@ -229,7 +229,7 @@ async function runSessionBitmapOp<T>(
   }
 
   const waitTimeoutMs = runtime.config.waitTimeoutMs;
-  const deadlineMs = waitTimeoutMs > 0 ? Date.now() + waitTimeoutMs : undefined;
+  const deadlineMs = policy === 'wait' && waitTimeoutMs > 0 ? Date.now() + waitTimeoutMs : undefined;
 
   while (true) {
     if (bitmap.closed) {
@@ -643,10 +643,19 @@ export function patchStorageCore(StorageCoreClass: AnyConstructor, runtime: Plug
           return caps.videoInterfaces;
         }
         // Under wait policy on a cold GPU-less host before the first renderer responds,
-        // expose a default render node placeholder so Immich's VAAPI/QSV command builder
-        // reaches our patched transcode() wait gate instead of failing early on dri=[].
+        // expose a placeholder list that defaults to renderD128 and matches any explicit renderD<N>
+        // so Immich's VAAPI/QSV command builder reaches our patched transcode() wait gate.
         if (videoPolicy === 'wait' && localFallback.dri.length === 0) {
-          return { dri: ['renderD128'], mali: false };
+          const placeholderDri = new Proxy(['renderD128'], {
+            get(target, prop, receiver) {
+              if (prop === 'includes') {
+                return (value: unknown) =>
+                  typeof value === 'string' && /^renderD\d+$/.test(value) ? true : target.includes(value as string);
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          });
+          return { dri: placeholderDri, mali: false };
         }
       }
       return localFallback;
@@ -658,7 +667,9 @@ export function patchStorageCore(StorageCoreClass: AnyConstructor, runtime: Plug
         enumerable: true,
         configurable: true,
         get() {
-          return [...resolveActive().dri];
+          const activeDri = resolveActive().dri;
+          // Preserve placeholder proxy behavior when cold-starting under wait; clone concrete arrays.
+          return activeDri.includes('renderD129') && activeDri.length === 1 ? activeDri : [...activeDri];
         },
       },
       mali: {

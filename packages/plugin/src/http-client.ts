@@ -196,6 +196,30 @@ async function parseHttpError(res: http.IncomingMessage, urlPath: string): Promi
   return new RendererUnavailableError(msg, { immediateBreaker: false });
 }
 
+const LOCAL_FS_ERROR_CODES = new Set([
+  'EACCES',
+  'EPERM',
+  'ENOSPC',
+  'EROFS',
+  'EDQUOT',
+  'EISDIR',
+  'ENOTDIR',
+  'ENOENT',
+  'ENAMETOOLONG',
+  'EXDEV',
+]);
+
+function maybeWrapLocalFsError(err: unknown, outputPath: string): unknown {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (typeof code === 'string' && LOCAL_FS_ERROR_CODES.has(code)) {
+    return new MediaExecutionError(
+      `Local output write failed (${code}) for ${redactText(outputPath)}`,
+      { code: `LOCAL_FS_${code}`, cause: err },
+    );
+  }
+  return err;
+}
+
 async function writeResponseAtomically(
   res: http.IncomingMessage,
   outputPath: string,
@@ -204,14 +228,19 @@ async function writeResponseAtomically(
   const dir = path.dirname(outputPath);
   const base = path.basename(outputPath);
   const tmpPath = path.join(dir, `${base}.irr.${crypto.randomBytes(6).toString('hex')}.tmp`);
-  await fs.mkdir(dir, { recursive: true });
+  try {
+    await fs.mkdir(dir, { recursive: true });
+  } catch (err) {
+    res.resume();
+    throw maybeWrapLocalFsError(err, outputPath);
+  }
   try {
     const ws = fsSync.createWriteStream(tmpPath);
     await pipeline(res, ws, { signal });
     await fs.rename(tmpPath, outputPath);
   } catch (err) {
     await fs.rm(tmpPath, { force: true }).catch(() => {});
-    throw err;
+    throw maybeWrapLocalFsError(err, outputPath);
   }
 }
 

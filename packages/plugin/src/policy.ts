@@ -86,11 +86,13 @@ export class PolicyGate {
     }
 
     const deadline =
-      deadlineOverrideMs !== undefined
-        ? deadlineOverrideMs
-        : this.waitTimeoutMs > 0
-          ? Date.now() + this.waitTimeoutMs
-          : Number.POSITIVE_INFINITY;
+      policy !== 'wait'
+        ? Number.POSITIVE_INFINITY
+        : deadlineOverrideMs !== undefined
+          ? deadlineOverrideMs
+          : this.waitTimeoutMs > 0
+            ? Date.now() + this.waitTimeoutMs
+            : Number.POSITIVE_INFINITY;
 
     let firstAttempt = true;
     while (true) {

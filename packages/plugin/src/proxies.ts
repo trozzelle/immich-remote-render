@@ -15,6 +15,7 @@ import {
   isAvailabilityError,
   isMediaExecutionError,
   isRendererAuthError,
+  isRendererBusyError,
   isRendererUnavailableError,
   redactText,
 } from '@immich-remote-render/protocol';
@@ -224,6 +225,9 @@ async function runSessionBitmapOp<T>(
     return localOp(localBmp);
   }
 
+  const waitTimeoutMs = runtime.config.waitTimeoutMs;
+  const deadlineMs = waitTimeoutMs > 0 ? Date.now() + waitTimeoutMs : undefined;
+
   while (true) {
     if (bitmap.closed) {
       throw new Error('RemoteBitmap has been closed');
@@ -259,7 +263,37 @@ async function runSessionBitmapOp<T>(
         return localOp(localBmp);
       }
 
-      // Policy is 'wait': singleflight re-open remote session across concurrent thumbnail/thumbhash calls.
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        throw new RendererUnavailableError(`Timed out waiting for image session recovery after ${waitTimeoutMs}ms`, {
+          cause: err,
+        });
+      }
+
+      if (isRendererBusyError(err)) {
+        const backoffMs = Math.min(err.retryAfterMs || 500, deadlineMs !== undefined ? Math.max(1, deadlineMs - Date.now()) : 5000);
+        await new Promise<void>((resolve, reject) => {
+          const sig = runtime.shutdownController.signal;
+          if (sig.aborted) {
+            const abortErr = new Error('Plugin shutting down');
+            abortErr.name = 'AbortError';
+            return reject(abortErr);
+          }
+          const timer = setTimeout(() => {
+            sig.removeEventListener('abort', onAbort);
+            resolve();
+          }, backoffMs);
+          const onAbort = () => {
+            clearTimeout(timer);
+            const abortErr = new Error('Plugin shutting down');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          };
+          sig.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+
+      // Policy is 'wait': singleflight re-open remote session across concurrent thumbnail/thumbhash calls,
+      // bounded by the shared operation deadline.
       await bitmap.getOrReopenRemote(attemptSessionId, () =>
         runtime.policyGate.execute(
           'thumbnail',
@@ -275,6 +309,7 @@ async function runSessionBitmapOp<T>(
           async () => {
             throw new RendererUnavailableError('Fallback not permitted under wait policy');
           },
+          deadlineMs,
         ),
       );
     }

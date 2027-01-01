@@ -231,8 +231,19 @@ async function main() {
         'Content-Type': 'application/octet-stream',
         'X-IRR-Filename': 'test-video.mp4',
         'X-IRR-Options': encodeOptionsHeader({
-          inputOptions: [],
-          outputOptions: ['-vframes', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg'],
+          inputOptions: ['-skip_frame', 'nointra', '-sws_flags', 'accurate_rnd+full_chroma_int'],
+          outputOptions: [
+            '-frames:v',
+            '1',
+            '-c:v',
+            'png',
+            '-compression_level',
+            '0',
+            '-f',
+            'image2pipe',
+            '-vf',
+            'scale=flags=accurate_rnd+full_chroma_int:out_range=pc,format=rgb48be',
+          ],
           twoPass: false,
           progress: { frameCount: 1, percentInterval: 10 },
         }),
@@ -241,10 +252,10 @@ async function main() {
     });
     if (!frameRes.ok) throw new Error(`/v1/video/frame failed: ${frameRes.status} ${await frameRes.text()}`);
     const frameBuf = Buffer.from(await frameRes.arrayBuffer());
-    if (frameBuf.length < 100 || frameBuf[0] !== 0xff || frameBuf[1] !== 0xd8) {
-      throw new Error(`Invalid JPEG frame output (${frameBuf.length} bytes)`);
+    if (frameBuf.length < 100 || frameBuf[0] !== 0x89 || frameBuf[1] !== 0x50 || frameBuf[2] !== 0x4e || frameBuf[3] !== 0x47) {
+      throw new Error(`Invalid PNG frame output (${frameBuf.length} bytes)`);
     }
-    console.log(`[verify] /v1/video/frame OK: ${frameBuf.length}B JPEG`);
+    console.log(`[verify] /v1/video/frame OK: ${frameBuf.length}B PNG`);
 
     const transcodeRes = await fetch(`${baseUrl}/v1/video/transcode`, {
       method: 'POST',
@@ -255,7 +266,22 @@ async function main() {
         'X-IRR-Output-Ext': '.mp4',
         'X-IRR-Options': encodeOptionsHeader({
           inputOptions: [],
-          outputOptions: ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28', '-movflags', '+faststart'],
+          outputOptions: [
+            '-c:v',
+            'libx264',
+            '-preset',
+            'ultrafast',
+            '-crf',
+            '28',
+            '-movflags',
+            '+faststart',
+            '-fps_mode',
+            'passthrough',
+            '-enc_time_base:v',
+            '1/1000',
+            '-v',
+            'verbose',
+          ],
           twoPass: false,
           progress: { frameCount: 24, percentInterval: 10 },
         }),

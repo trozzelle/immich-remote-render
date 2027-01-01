@@ -93,13 +93,16 @@ export type GenerateThumbhashOptions = z.infer<typeof GenerateThumbhashOptionsSc
 export const ReadTagsOptionsSchema = z.object({}).passthrough();
 export type ReadTagsOptions = z.infer<typeof ReadTagsOptionsSchema>;
 
+const SAFE_EXIF_TAG_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const SAFE_EXIF_GROUP_RE = /^[A-Za-z][A-Za-z0-9:_-]{0,63}$/;
+
 export const ExtractBinaryTagOptionsSchema = z.object({
-  tagName: z.string().min(1),
+  tagName: z.string().regex(SAFE_EXIF_TAG_RE, 'Invalid ExifTool tag identifier'),
 });
 export type ExtractBinaryTagOptions = z.infer<typeof ExtractBinaryTagOptionsSchema>;
 
 export const EmbeddedImagesOptionsSchema = z.object({
-  tags: z.array(z.string()),
+  tags: z.array(z.string().regex(SAFE_EXIF_TAG_RE, 'Invalid ExifTool tag identifier')).max(32),
 });
 export type EmbeddedImagesOptions = z.infer<typeof EmbeddedImagesOptionsSchema>;
 
@@ -109,7 +112,7 @@ export const WriteExifOptionsSchema = z.object({
 export type WriteExifOptions = z.infer<typeof WriteExifOptionsSchema>;
 
 export const CopyTagGroupOptionsSchema = z.object({
-  tagGroup: z.string().min(1),
+  tagGroup: z.string().regex(SAFE_EXIF_GROUP_RE, 'Invalid ExifTool tag group'),
 });
 export type CopyTagGroupOptions = z.infer<typeof CopyTagGroupOptionsSchema>;
 
@@ -122,7 +125,7 @@ export const PathRequestBodySchema = z.object({
 export type PathRequestBody = z.infer<typeof PathRequestBodySchema>;
 
 export const CopyTagGroupPathBodySchema = z.object({
-  tagGroup: z.string().min(1),
+  tagGroup: z.string().regex(SAFE_EXIF_GROUP_RE, 'Invalid ExifTool tag group'),
   remoteSourcePath: z.string().min(1),
   remoteTargetPath: z.string().min(1),
   remoteOutputPath: z.string().min(1).optional(),

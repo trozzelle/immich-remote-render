@@ -78,13 +78,19 @@ export class PolicyGate {
     domain: JobDomain,
     remoteOp: (url: string) => Promise<T>,
     localOp: () => Promise<T>,
+    deadlineOverrideMs?: number,
   ): Promise<T> {
     const policy = this.policies[domain];
     if (policy === 'local') {
       return localOp();
     }
 
-    const deadline = this.waitTimeoutMs > 0 ? Date.now() + this.waitTimeoutMs : Number.POSITIVE_INFINITY;
+    const deadline =
+      deadlineOverrideMs !== undefined
+        ? deadlineOverrideMs
+        : this.waitTimeoutMs > 0
+          ? Date.now() + this.waitTimeoutMs
+          : Number.POSITIVE_INFINITY;
 
     while (true) {
       if (this.shutdownSignal.aborted) {

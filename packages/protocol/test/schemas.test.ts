@@ -28,6 +28,19 @@ describe('protocol schemas & option header encoding', () => {
     expect(() => decodeOptionsHeader(undefined, TranscodeOptionsSchema)).toThrow();
   });
 
+  it('rejects ExifTool argument injection in tag schemas', async () => {
+    const { EmbeddedImagesOptionsSchema, ExtractBinaryTagOptionsSchema, CopyTagGroupOptionsSchema } = await import(
+      '../src/schemas.js'
+    );
+    expect(EmbeddedImagesOptionsSchema.safeParse({ tags: ['PreviewImage', 'JpgFromRaw'] }).success).toBe(true);
+    expect(EmbeddedImagesOptionsSchema.safeParse({ tags: ['-Artist=pwned'] }).success).toBe(false);
+    expect(EmbeddedImagesOptionsSchema.safeParse({ tags: ['TagsFromFile=/etc/passwd'] }).success).toBe(false);
+    expect(ExtractBinaryTagOptionsSchema.safeParse({ tagName: 'ThumbnailImage' }).success).toBe(true);
+    expect(ExtractBinaryTagOptionsSchema.safeParse({ tagName: 'ThumbnailImage=/tmp/x' }).success).toBe(false);
+    expect(CopyTagGroupOptionsSchema.safeParse({ tagGroup: 'XMP-GPano' }).success).toBe(true);
+    expect(CopyTagGroupOptionsSchema.safeParse({ tagGroup: '-overwrite_original' }).success).toBe(false);
+  });
+
   it('validates HealthResponse payload', () => {
     const parsed = HealthResponseSchema.parse({
       status: 'ok',

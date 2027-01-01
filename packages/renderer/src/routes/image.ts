@@ -36,7 +36,11 @@ export async function handleImageSessionCreate(
     cleanupInput = input.cleanup;
 
     const bitmap = await runWithSemaphore(ctx.semaphores.thumbnail, signal, () =>
-      runMediaOp(signal, () => ctx.executor.decodeImage(input.inputPath, input.options)),
+      runMediaOp(
+        signal,
+        () => ctx.executor.decodeImage(input.inputPath, input.options),
+        (lateBmp) => lateBmp.close(),
+      ),
     );
 
     try {
@@ -73,7 +77,7 @@ export async function handleImageSessionThumbnail(
   let lease: SessionLease<BitmapHandle> | undefined;
 
   try {
-    const body = await readJsonBody(req, SessionThumbnailBodySchema);
+    const body = await readJsonBody(req, SessionThumbnailBodySchema, signal);
     const remoteOutputPath = await validateOptionalWritePath(ctx.pathGuard, body.remoteOutputPath);
 
     lease = ctx.sessions.acquire(sessionId);
@@ -90,7 +94,7 @@ export async function handleImageSessionThumbnail(
       runMediaOp(signal, () => ctx.executor.generateThumbnail(bitmap, body.options, outHandle.path)),
     );
 
-    await sendFileOrDirectWrite(res, ctx, outHandle.path, remoteOutputPath, startedAtMs);
+    await sendFileOrDirectWrite(res, ctx, outHandle.path, remoteOutputPath, startedAtMs, undefined, signal);
   } finally {
     cleanupTimer();
     lease?.release();
@@ -108,7 +112,7 @@ export async function handleImageSessionThumbhash(
   let lease: SessionLease<BitmapHandle> | undefined;
 
   try {
-    const options = await readJsonBody(req, GenerateThumbhashOptionsSchema);
+    const options = await readJsonBody(req, GenerateThumbhashOptionsSchema, signal);
     lease = ctx.sessions.acquire(sessionId);
     if (!lease) {
       throw new HttpRouteError(404, 'SESSION_NOT_FOUND', `Image session not found or expired: ${sessionId}`);

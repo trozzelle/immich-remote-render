@@ -74,7 +74,7 @@ export async function handleExifWrite(req: IncomingMessage, res: ServerResponse,
       runMediaOp(signal, () => ctx.executor.writeExif(decodedTags, targetPath)),
     );
 
-    await sendFileOrDirectWrite(res, ctx, targetPath, input.remoteOutputPath, startedAtMs, ok);
+    await sendFileOrDirectWrite(res, ctx, targetPath, input.remoteOutputPath, startedAtMs, ok, signal);
   } finally {
     cleanupTimer();
     await cleanupWork?.().catch(() => {});
@@ -284,7 +284,7 @@ export async function handleExifCopyTagGroup(
     let remoteOutputPath: string | undefined;
 
     if (contentType.includes('application/json')) {
-      const body = await readJsonBody(req, CopyTagGroupPathBodySchema);
+      const body = await readJsonBody(req, CopyTagGroupPathBodySchema, signal);
       remoteOutputPath = await validateOptionalWritePath(ctx.pathGuard, body.remoteOutputPath);
 
       const resolvedSource = await ctx.pathGuard.resolveReadablePath(body.remoteSourcePath);
@@ -331,7 +331,7 @@ export async function handleExifCopyTagGroup(
       runMediaOp(signal, () => ctx.executor.copyTagGroup(tagGroup, sourcePath, targetPath)),
     );
 
-    await sendFileOrDirectWrite(res, ctx, targetPath, remoteOutputPath, startedAtMs, ok);
+    await sendFileOrDirectWrite(res, ctx, targetPath, remoteOutputPath, startedAtMs, ok, signal);
   } finally {
     cleanupTimer();
     await cleanupSource?.().catch(() => {});

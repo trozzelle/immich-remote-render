@@ -155,11 +155,49 @@ export class TempFileManager {
     }
   }
 
-  async atomicDirectWriteFromFile(sourcePath: string, targetPath: string): Promise<number> {
-    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+  async atomicDirectWriteFromFile(
+    sourcePath: string,
+    targetPath: string,
+    options?: {
+      signal?: AbortSignal;
+      verifyContained?: (dirPath: string) => Promise<void>;
+    },
+  ): Promise<number> {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw signal.reason ?? new Error('Direct write aborted');
+    }
+
+    const parentDir = path.dirname(targetPath);
+    await fs.mkdir(parentDir, { recursive: true });
+    if (options?.verifyContained) {
+      await options.verifyContained(parentDir);
+    }
+
+    const dirFlags =
+      fsSync.constants.O_RDONLY |
+      (fsSync.constants.O_DIRECTORY ?? 0) |
+      (fsSync.constants.O_NOFOLLOW ?? 0);
+    const parentFh = await fs.open(parentDir, dirFlags);
     const tmpTarget = `${targetPath}.irr.${crypto.randomBytes(6).toString('hex')}.tmp`;
     let fh: fs.FileHandle | undefined;
     try {
+      const pinnedStat = await parentFh.stat();
+      if (!pinnedStat.isDirectory()) {
+        throw new Error('Direct-write parent is not a directory');
+      }
+      const verifyParentIdentity = async () => {
+        const currentParentStat = await fs.lstat(parentDir);
+        if (
+          currentParentStat.isSymbolicLink() ||
+          currentParentStat.dev !== pinnedStat.dev ||
+          currentParentStat.ino !== pinnedStat.ino
+        ) {
+          throw new Error('Direct-write parent directory changed during write');
+        }
+      };
+      await verifyParentIdentity();
+
       fh = await fs.open(
         tmpTarget,
         fsSync.constants.O_CREAT |
@@ -170,7 +208,12 @@ export class TempFileManager {
       );
       const ws = fh.createWriteStream();
       fh = undefined;
-      await pipeline(fsSync.createReadStream(sourcePath), ws);
+      await pipeline(fsSync.createReadStream(sourcePath), ws, signal ? { signal } : undefined);
+
+      if (signal?.aborted) {
+        throw signal.reason ?? new Error('Direct write aborted before publish');
+      }
+
       const stat = await fs.lstat(tmpTarget);
       if (stat.isSymbolicLink() || !stat.isFile()) {
         throw new Error('Refusing to rename non-regular temp output');
@@ -185,12 +228,19 @@ export class TempFileManager {
           throw err;
         }
       }
+
+      await verifyParentIdentity();
+      if (options?.verifyContained) {
+        await options.verifyContained(parentDir);
+      }
       await fs.rename(tmpTarget, targetPath);
       return stat.size;
     } catch (error) {
       await fh?.close().catch(() => {});
       await fs.rm(tmpTarget, { force: true }).catch(() => {});
       throw error;
+    } finally {
+      await parentFh.close().catch(() => {});
     }
   }
 }

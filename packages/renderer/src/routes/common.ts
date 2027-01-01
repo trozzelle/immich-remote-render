@@ -117,13 +117,26 @@ export async function sendFileOrDirectWrite(
   remoteOutputPath: string | undefined,
   startedAtMs: number,
   resultOk?: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new HttpRouteError(499, 'CLIENT_CLOSED', 'Request aborted before response');
+  }
+
   if (remoteOutputPath) {
     const rechecked = await ctx.pathGuard.resolveWritablePath(remoteOutputPath);
     if (!rechecked.ok) {
       throw new HttpRouteError(403, 'FORBIDDEN', rechecked.reason, { remotePath: remoteOutputPath });
     }
-    const bytes = await ctx.tempFiles.atomicDirectWriteFromFile(outputFilePath, rechecked.path);
+    const bytes = await ctx.tempFiles.atomicDirectWriteFromFile(outputFilePath, rechecked.path, {
+      signal,
+      verifyContained: async () => {
+        const verified = await ctx.pathGuard.resolveWritablePath(remoteOutputPath);
+        if (!verified.ok) {
+          throw new HttpRouteError(403, 'FORBIDDEN', verified.reason, { remotePath: remoteOutputPath });
+        }
+      },
+    });
     const durationMs = Math.max(0, Date.now() - startedAtMs);
     sendJson(res, 200, {
       writtenDirect: true,
@@ -144,14 +157,18 @@ export async function sendFileOrDirectWrite(
     headers['X-IRR-Result-Ok'] = resultOk ? 'true' : 'false';
   }
   res.writeHead(200, headers);
-  await pipeline(fsSync.createReadStream(outputFilePath), res);
+  await pipeline(fsSync.createReadStream(outputFilePath), res, signal ? { signal } : undefined);
 }
 
 export async function readJsonBody<TSchema extends z.ZodTypeAny>(
   req: IncomingMessage,
   schema: TSchema,
+  signal?: AbortSignal,
   maxBytes = 1024 * 1024,
 ): Promise<z.output<TSchema>> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Operation timed out');
+  }
   const contentLengthHeader = getHeaderString(req, 'content-length');
   if (contentLengthHeader) {
     const declared = Number(contentLengthHeader);
@@ -160,15 +177,32 @@ export async function readJsonBody<TSchema extends z.ZodTypeAny>(
     }
   }
 
+  const onAbort = () => {
+    req.destroy(signal?.reason instanceof Error ? signal.reason : new Error('Aborted'));
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
   const chunks: Buffer[] = [];
   let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) {
-      throw new PayloadTooLargeError(maxBytes);
+  try {
+    for await (const chunk of req) {
+      if (signal?.aborted) {
+        throw signal.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Operation timed out');
+      }
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        throw new PayloadTooLargeError(maxBytes);
+      }
+      chunks.push(buf);
     }
-    chunks.push(buf);
+  } catch (err) {
+    if (signal?.aborted) {
+      throw signal.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Operation timed out');
+    }
+    throw err;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
 
   const rawText = Buffer.concat(chunks).toString('utf8');
@@ -221,7 +255,7 @@ export async function resolveSingleInput<TSchema extends z.ZodTypeAny>(
   const contentType = (getHeaderString(req, 'content-type') ?? '').toLowerCase();
 
   if (contentType.includes('application/json')) {
-    const body = await readJsonBody(req, PathRequestBodySchema);
+    const body = await readJsonBody(req, PathRequestBodySchema, opts?.signal);
     let parsedOptions: z.output<TSchema>;
     try {
       parsedOptions = optionsSchema.parse(body.options ?? {}) as z.output<TSchema>;
@@ -346,7 +380,11 @@ function extractStderr(err: unknown): string | undefined {
   return undefined;
 }
 
-export async function runMediaOp<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+export async function runMediaOp<T>(
+  signal: AbortSignal,
+  fn: () => Promise<T>,
+  onLateResult?: (value: T) => void,
+): Promise<T> {
   if (signal.aborted) {
     throw signal.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Operation aborted');
   }
@@ -379,6 +417,13 @@ export async function runMediaOp<T>(signal: AbortSignal, fn: () => Promise<T>): 
       throw err;
     });
     if (hasAborted || signal.aborted) {
+      if (onLateResult) {
+        try {
+          onLateResult(result);
+        } catch {
+          // Ignore disposal errors for late aborted results.
+        }
+      }
       throw abortError ?? signal.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Operation timed out');
     }
     return result;

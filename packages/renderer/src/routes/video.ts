@@ -52,7 +52,7 @@ export async function handleVideoTranscode(req: IncomingMessage, res: ServerResp
       runMediaOp(signal, () => ctx.executor.transcode(input.inputPath, outHandle.path, input.options)),
     );
 
-    await sendFileOrDirectWrite(res, ctx, outHandle.path, input.remoteOutputPath, startedAtMs);
+    await sendFileOrDirectWrite(res, ctx, outHandle.path, input.remoteOutputPath, startedAtMs, undefined, signal);
   } finally {
     cleanupTimer();
     await cleanupOutput?.().catch(() => {});

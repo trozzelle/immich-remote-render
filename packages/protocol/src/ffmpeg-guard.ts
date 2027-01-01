@@ -31,6 +31,7 @@ const FORBIDDEN_FLAGS = new Set([
   '-loglevel_file',
 ]);
 
+// Verified against Immich v4.0.1 server/src/utils/media.ts (BaseConfig, ThumbnailConfig, NVENC, VAAPI, QSV, RKMPP)
 const ALLOWED_INPUT_FLAGS = new Set([
   '-hwaccel',
   '-hwaccel_output_format',
@@ -39,6 +40,7 @@ const ALLOWED_INPUT_FLAGS = new Set([
   '-filter_hw_device',
   '-vaapi_device',
   '-qsv_device',
+  '-afbc',
   '-ss',
   '-t',
   '-to',
@@ -63,6 +65,7 @@ const ALLOWED_INPUT_FLAGS = new Set([
   '-display_rotation',
   '-apply_cropping',
   '-skip_frame',
+  '-sws_flags',
   '-discard',
 ]);
 
@@ -83,15 +86,23 @@ const ALLOWED_OUTPUT_FLAGS = new Set([
   '-pix_fmt',
   '-crf',
   '-qp',
+  '-qp:v',
+  '-qp_init',
+  '-qp_min',
+  '-qp_max',
   '-cq',
+  '-cq:v',
   '-q:v',
   '-qscale:v',
   '-q:a',
+  '-qmin',
   '-b:v',
   '-b:a',
   '-minrate',
   '-maxrate',
   '-bufsize',
+  '-b_qfactor',
+  '-i_qfactor',
   '-preset',
   '-tune',
   '-profile:v',
@@ -102,10 +113,12 @@ const ALLOWED_OUTPUT_FLAGS = new Set([
   '-g',
   '-keyint_min',
   '-sc_threshold',
+  '-sc_threshold:v',
   '-bf',
   '-refs',
   '-movflags',
   '-f',
+  '-v',
   '-vframes',
   '-frames:v',
   '-aframes',
@@ -117,6 +130,7 @@ const ALLOWED_OUTPUT_FLAGS = new Set([
   '-fps_mode',
   '-vsync',
   '-async',
+  '-enc_time_base:v',
   '-map',
   '-map_metadata',
   '-map_chapters',
@@ -141,6 +155,7 @@ const ALLOWED_OUTPUT_FLAGS = new Set([
   '-metadata:s:v:0',
   '-metadata:s:a:0',
   '-rc',
+  '-rc_mode',
   '-rc-lookahead',
   '-spatial_aq',
   '-temporal_aq',
@@ -149,8 +164,13 @@ const ALLOWED_OUTPUT_FLAGS = new Set([
   '-aq-strength',
   '-b_ref_mode',
   '-multipass',
+  '-forced-idr',
+  '-idr_interval',
   '-global_quality',
+  '-global_quality:v',
   '-compression_level',
+  '-cpu-used',
+  '-row-mt',
   '-look_ahead',
   '-look_ahead_depth',
   '-extbrc',
@@ -169,10 +189,6 @@ const ALLOWED_OUTPUT_FLAGS = new Set([
   '-copyts',
   '-shortest',
   '-fpsmax',
-  '-rc_mode',
-  '-qp_init',
-  '-qp_min',
-  '-qp_max',
   '-init_hw_device',
   '-filter_hw_device',
   '-bsf:v',
@@ -195,20 +211,150 @@ const BOOLEAN_FLAGS = new Set([
 
 const DEVICE_VALUE_FLAGS = new Set(['-hwaccel_device', '-vaapi_device', '-qsv_device', '-init_hw_device']);
 const FILTER_FLAGS = new Set(['-vf', '-af', '-filter:v', '-filter:a']);
+const ENCODER_PARAMS_FLAGS = new Set(['-x264-params', '-x265-params', '-svtav1-params']);
+
+// Strict allowlist of safe video/audio filters used by Immich v4.0.1 (no file-reading or file-writing filters).
+const ALLOWED_VIDEO_FILTERS = new Set([
+  'scale',
+  'scale_cuda',
+  'scale_vaapi',
+  'scale_qsv',
+  'scale_rkrga',
+  'scale_vt',
+  'scale_npp',
+  'tonemap',
+  'tonemapx',
+  'tonemap_cuda',
+  'tonemap_opencl',
+  'tonemap_vaapi',
+  'vpp_qsv',
+  'zscale',
+  'format',
+  'hwupload',
+  'hwupload_cuda',
+  'hwdownload',
+  'hwmap',
+  'setparams',
+  'setsar',
+  'setdar',
+  'fps',
+  'transpose',
+  'vflip',
+  'hflip',
+  'crop',
+  'pad',
+  'colorspace',
+  'yadif',
+  'bwdif',
+  'deinterlace_vaapi',
+  'deinterlace_qsv',
+  'select',
+  'thumbnail',
+]);
+
+const ALLOWED_AUDIO_FILTERS = new Set(['aresample', 'aformat', 'volume', 'pan', 'channelmap']);
+
+const ALLOWED_ENCODER_PARAM_KEYS = new Set([
+  'frame-threads',
+  'pools',
+  'log-level',
+  'no-info',
+  'aq-mode',
+  'aq-strength',
+  'rc-lookahead',
+  'bframes',
+  'ref',
+  'keyint',
+  'min-keyint',
+  'scenecut',
+  'open-gop',
+  'no-open-gop',
+  'repeat-headers',
+  'vbv-maxrate',
+  'vbv-bufsize',
+  'crf',
+  'qp',
+  'tune',
+  'fast-decode',
+  'film-grain',
+  'enable-overlays',
+  'lp',
+  'pin',
+  'lookahead',
+  'scm',
+  'colorprim',
+  'transfer',
+  'colormatrix',
+  'range',
+  'hdr10',
+  'hdr10-opt',
+  'master-display',
+  'max-cll',
+]);
 
 const URL_SCHEME_RE = /(?:^|[\s=,'"])(?:https?|ftps?|rtsp|rtmp|file|concat|subfile|pipe|tee|tcp|udp|tls|srt|crypto|data|fd|cache|async):/i;
-const DANGEROUS_FILTER_RE = /\b(?:movie|amovie|sendcmd|asendcmd|zmq|azmq|lut3d|haldclut|subtitles|ass|drawtext|flite|ladspa|frei0r|vapoursynth|openclsrc)\s*=/i;
 const SAFE_DEVICE_RE = /^(?:[a-z0-9_]+(?:=[a-z0-9_]+)?(?::(?:\/dev\/dri\/renderD\d+|\/dev\/dri\/card\d+|[0-9]+))?|\/dev\/dri\/renderD\d+|\/dev\/dri\/card\d+|\d+)$/i;
+const SAFE_FILTER_ARG_RE = /^[A-Za-z0-9_.:=+|()\-*]+$/;
+const SAFE_ENCODER_VAL_RE = /^[A-Za-z0-9._+\-,()]+$/;
+const FORBIDDEN_FILTER_KEY_RE = /\b(?:file|filename|stats|log|csv|script|url|uri)\s*=/i;
 
 function tokenizeOptionEntry(entry: string): string[] {
   const trimmed = entry.trim();
   if (!trimmed) return [];
-  // Immich passes either separate tokens (['-c:v', 'libx264']) or combined pairs (['-c:v libx264']).
   const spaceIdx = trimmed.indexOf(' ');
   if (trimmed.startsWith('-') && spaceIdx > 0) {
     return [trimmed.slice(0, spaceIdx), trimmed.slice(spaceIdx + 1).trim()];
   }
   return [trimmed];
+}
+
+function validateFilterGraph(flag: string, expr: string): void {
+  if (!expr || expr.includes(';') || expr.includes('/') || expr.includes('\\') || expr.includes('..')) {
+    throw new Error(`Disallowed filter graph syntax in FFmpeg option ${flag}`);
+  }
+  if (FORBIDDEN_FILTER_KEY_RE.test(expr)) {
+    throw new Error(`Disallowed file parameter in FFmpeg filter ${flag}`);
+  }
+  const allowedFilters = flag === '-af' || flag === '-filter:a' ? ALLOWED_AUDIO_FILTERS : ALLOWED_VIDEO_FILTERS;
+  const segments = expr.split(',');
+  for (const rawSeg of segments) {
+    const seg = rawSeg.trim();
+    if (!seg) {
+      throw new Error(`Empty filter segment in FFmpeg option ${flag}`);
+    }
+    const eqIdx = seg.indexOf('=');
+    const filterName = (eqIdx >= 0 ? seg.slice(0, eqIdx) : seg).trim();
+    if (!allowedFilters.has(filterName)) {
+      throw new Error(`Disallowed FFmpeg filter '${filterName}' in ${flag}`);
+    }
+    if (eqIdx >= 0) {
+      const args = seg.slice(eqIdx + 1);
+      if (!SAFE_FILTER_ARG_RE.test(args)) {
+        throw new Error(`Disallowed characters in FFmpeg filter '${filterName}' arguments`);
+      }
+    }
+  }
+}
+
+function validateEncoderParams(flag: string, value: string): void {
+  if (!value || value.includes('/') || value.includes('\\') || value.includes('..')) {
+    throw new Error(`Disallowed encoder params in FFmpeg option ${flag}`);
+  }
+  for (const rawPart of value.split(':')) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eqIdx = part.indexOf('=');
+    const key = (eqIdx >= 0 ? part.slice(0, eqIdx) : part).toLowerCase();
+    if (!ALLOWED_ENCODER_PARAM_KEYS.has(key)) {
+      throw new Error(`Disallowed encoder param '${key}' in ${flag}`);
+    }
+    if (eqIdx >= 0) {
+      const val = part.slice(eqIdx + 1);
+      if (!SAFE_ENCODER_VAL_RE.test(val)) {
+        throw new Error(`Disallowed encoder param value for '${key}' in ${flag}`);
+      }
+    }
+  }
 }
 
 function validateOptionList(rawOptions: string[], allowed: Set<string>, label: string): void {
@@ -257,13 +403,15 @@ function validateOptionList(rawOptions: string[], allowed: Set<string>, label: s
     }
 
     if (FILTER_FLAGS.has(token)) {
-      if (DANGEROUS_FILTER_RE.test(value) || value.includes('/') || value.includes('\\')) {
-        throw new Error(`Disallowed filter expression in FFmpeg option ${token}`);
-      }
+      validateFilterGraph(token, value);
       continue;
     }
 
-    // Disallow arbitrary filesystem paths in generic option values (e.g. -f /tmp/x or -passlogfile)
+    if (ENCODER_PARAMS_FLAGS.has(token)) {
+      validateEncoderParams(token, value);
+      continue;
+    }
+
     if (value.startsWith('/') || value.startsWith('./') || value.startsWith('../') || value.includes('..')) {
       throw new Error(`Disallowed path value in FFmpeg option ${token}`);
     }

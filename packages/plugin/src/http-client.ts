@@ -64,12 +64,17 @@ function encodeRemotePathHeader(remotePath: string): string {
   return Buffer.from(remotePath, 'utf8').toString('base64url');
 }
 
+function getContentTypeEssence(res: http.IncomingMessage): string {
+  const raw = String(res.headers['content-type'] ?? '');
+  return raw.split(';')[0]!.trim().toLowerCase();
+}
+
 function assertOctetStreamContentType(res: http.IncomingMessage, urlPath: string): void {
-  const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
-  if (!contentType.includes('application/octet-stream')) {
+  const essence = getContentTypeEssence(res);
+  if (essence !== 'application/octet-stream') {
     res.resume();
     throw new RendererUnavailableError(
-      `Unexpected Content-Type ${JSON.stringify(contentType || 'missing')} on ${urlPath} (expected application/octet-stream)`,
+      `Unexpected Content-Type ${JSON.stringify(essence || 'missing')} on ${urlPath} (expected application/octet-stream)`,
       { immediateBreaker: false },
     );
   }
@@ -158,6 +163,9 @@ async function parseHttpError(res: http.IncomingMessage, urlPath: string): Promi
 
   const msg = redactText(envelope?.message ?? (rawText.trim() || `HTTP ${status} on ${urlPath}`));
 
+  if (status === 400) {
+    return new MediaExecutionError(msg, { code: envelope?.code ?? 'BAD_REQUEST' });
+  }
   if (status === 401 || status === 403) {
     return new RendererAuthError(msg, status);
   }
@@ -579,9 +587,10 @@ export class RendererHttpClient {
     output: string | Writable,
     combinedSignal: AbortSignal,
     urlPath: string,
+    allowDirectWrite = false,
   ): Promise<void> {
-    const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
-    if (contentType.includes('application/json')) {
+    const essence = getContentTypeEssence(res);
+    if (allowDirectWrite && essence === 'application/json') {
       const buf = await readFullBuffer(res);
       DirectWriteResponseSchema.parse(JSON.parse(buf.toString('utf8')));
       return;
@@ -599,9 +608,10 @@ export class RendererHttpClient {
     targetPath: string,
     urlPath: string,
     combinedSignal: AbortSignal,
+    allowDirectWrite = false,
   ): Promise<boolean> {
-    const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
-    if (contentType.includes('application/json')) {
+    const essence = getContentTypeEssence(res);
+    if (allowDirectWrite && essence === 'application/json') {
       const buf = await readFullBuffer(res);
       const parsed = DirectWriteResponseSchema.parse(JSON.parse(buf.toString('utf8')));
       return parsed.ok ?? true;
@@ -665,7 +675,7 @@ export class RendererHttpClient {
       timeoutMs: this.videoTimeoutMs,
       signal,
       handleResponse: (res, combinedSignal) =>
-        this.handleFileOrDirectResponse(res, output, combinedSignal, '/v1/video/transcode'),
+        this.handleFileOrDirectResponse(res, output, combinedSignal, '/v1/video/transcode', Boolean(remoteOutputPath)),
     });
   }
 
@@ -787,6 +797,7 @@ export class RendererHttpClient {
             outputPath,
             combinedSignal,
             `/v1/image/sessions/${encodeURIComponent(sessionId)}/thumbnail`,
+            Boolean(remoteOutputPath),
           ),
       });
     };
@@ -942,7 +953,7 @@ export class RendererHttpClient {
       timeoutMs: this.requestTimeoutMs,
       signal,
       handleResponse: (res, combinedSignal) =>
-        this.handleExifWriteResponse(res, targetPath, '/v1/exif/write', combinedSignal),
+        this.handleExifWriteResponse(res, targetPath, '/v1/exif/write', combinedSignal, Boolean(remoteOutputPath)),
     });
   }
 
@@ -958,7 +969,13 @@ export class RendererHttpClient {
     const remoteOutputPath = this.resolveRemoteOutputPath(targetPath);
 
     const handleCopyResponse = (res: http.IncomingMessage, combinedSignal: AbortSignal) =>
-      this.handleExifWriteResponse(res, targetPath, '/v1/exif/copy-tag-group', combinedSignal);
+      this.handleExifWriteResponse(
+        res,
+        targetPath,
+        '/v1/exif/copy-tag-group',
+        combinedSignal,
+        Boolean(remoteOutputPath),
+      );
 
     if (remoteSourcePath && remoteTargetPath) {
       try {

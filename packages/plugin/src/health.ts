@@ -291,6 +291,16 @@ export class HealthMonitor {
     return undefined;
   }
 
+  getLastKnownCapabilities(): CapabilitiesResponse | undefined {
+    const active = this.getCapabilities();
+    if (active) return active;
+    for (const url of this.orderedUrls) {
+      const cap = this.states.get(url)?.capabilities;
+      if (cap) return cap;
+    }
+    return undefined;
+  }
+
   markFailure(url: string, immediate = false): void {
     const state = this.states.get(url);
     if (!state) return;

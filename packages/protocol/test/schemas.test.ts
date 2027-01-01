@@ -35,8 +35,10 @@ describe('protocol schemas & option header encoding', () => {
     expect(EmbeddedImagesOptionsSchema.safeParse({ tags: ['PreviewImage', 'JpgFromRaw'] }).success).toBe(true);
     expect(EmbeddedImagesOptionsSchema.safeParse({ tags: ['-Artist=pwned'] }).success).toBe(false);
     expect(EmbeddedImagesOptionsSchema.safeParse({ tags: ['TagsFromFile=/etc/passwd'] }).success).toBe(false);
-    expect(ExtractBinaryTagOptionsSchema.safeParse({ tagName: 'ThumbnailImage' }).success).toBe(true);
+    expect(ExtractBinaryTagOptionsSchema.safeParse({ tagName: 'MotionPhotoVideo' }).success).toBe(true);
+    expect(ExtractBinaryTagOptionsSchema.safeParse({ tagName: 'restore_original' }).success).toBe(false);
     expect(ExtractBinaryTagOptionsSchema.safeParse({ tagName: 'ThumbnailImage=/tmp/x' }).success).toBe(false);
+    expect(EmbeddedImagesOptionsSchema.safeParse({ tags: ['restore_original'] }).success).toBe(false);
     expect(CopyTagGroupOptionsSchema.safeParse({ tagGroup: 'XMP-GPano' }).success).toBe(true);
     expect(CopyTagGroupOptionsSchema.safeParse({ tagGroup: '-overwrite_original' }).success).toBe(false);
   });

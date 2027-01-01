@@ -272,7 +272,7 @@ describe('renderer HTTP server', () => {
 
     // 6. Multipart copy-tag-group
     const form = new FormData();
-    form.set('options', JSON.stringify({ tagGroup: 'All' }));
+    form.set('options', JSON.stringify({ tagGroup: 'XMP-GPano' }));
     form.set('source', new Blob([Buffer.from('src')]), 'src.jpg');
     form.set('target', new Blob([Buffer.from('tgt')]), 'tgt.jpg');
     const copyRes = await fetch(`${base}/v1/exif/copy-tag-group`, {
@@ -290,7 +290,7 @@ describe('renderer HTTP server', () => {
       method: 'POST',
       headers: { ...authHeaders, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        tagGroup: 'Exif',
+        tagGroup: 'XMP-GPano',
         remoteSourcePath: path.join(readRoot, 'src.jpg'),
         remoteTargetPath: path.join(readRoot, 'tgt.jpg'),
       }),

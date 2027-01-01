@@ -2,8 +2,11 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
 import {
+  CopyTagGroupOptionsSchema,
   type DecodeImageOptions,
+  EmbeddedImagesOptionsSchema,
   type ExifConstructors,
+  ExtractBinaryTagOptionsSchema,
   type GenerateThumbhashOptions,
   type GenerateThumbnailOptions,
   type ProbeOptions,
@@ -211,7 +214,7 @@ function markFailureFromSessionError(runtime: PluginRuntime, url: string, err: u
 async function runSessionBitmapOp<T>(
   runtime: PluginRuntime,
   bitmap: RemoteBitmap,
-  remoteOp: (rendererUrl: string, sessionId: string) => Promise<T>,
+  remoteOp: (rendererUrl: string, sessionId: string, opSignal: AbortSignal) => Promise<T>,
   localOp: (localBmp: LocalBitmapLike) => Promise<T>,
   decodeLocalFn: () => Promise<LocalBitmapLike>,
 ): Promise<T> {
@@ -227,6 +230,7 @@ async function runSessionBitmapOp<T>(
 
   const waitTimeoutMs = runtime.config.waitTimeoutMs;
   const deadlineMs = waitTimeoutMs > 0 ? Date.now() + waitTimeoutMs : undefined;
+  let isRetry = false;
 
   while (true) {
     if (bitmap.closed) {
@@ -237,12 +241,22 @@ async function runSessionBitmapOp<T>(
       abortErr.name = 'AbortError';
       throw abortErr;
     }
+    if (isRetry && deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      throw new RendererUnavailableError(`Timed out waiting for image session recovery after ${waitTimeoutMs}ms`);
+    }
 
     const attemptUrl = bitmap.rendererUrl;
     const attemptSessionId = bitmap.sessionId;
+    const attemptSignal =
+      isRetry && deadlineMs !== undefined
+        ? AbortSignal.any([
+            runtime.shutdownController.signal,
+            AbortSignal.timeout(Math.max(1, deadlineMs - Date.now())),
+          ])
+        : runtime.shutdownController.signal;
 
     try {
-      const result = await remoteOp(attemptUrl, attemptSessionId);
+      const result = await remoteOp(attemptUrl, attemptSessionId, attemptSignal);
       runtime.health.markSuccess(attemptUrl);
       return result;
     } catch (err) {
@@ -263,6 +277,7 @@ async function runSessionBitmapOp<T>(
         return localOp(localBmp);
       }
 
+      isRetry = true;
       if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
         throw new RendererUnavailableError(`Timed out waiting for image session recovery after ${waitTimeoutMs}ms`, {
           cause: err,
@@ -270,7 +285,13 @@ async function runSessionBitmapOp<T>(
       }
 
       if (isRendererBusyError(err)) {
-        const backoffMs = Math.min(err.retryAfterMs || 500, deadlineMs !== undefined ? Math.max(1, deadlineMs - Date.now()) : 5000);
+        const remaining = deadlineMs !== undefined ? deadlineMs - Date.now() : 5000;
+        if (deadlineMs !== undefined && remaining <= 0) {
+          throw new RendererUnavailableError(`Timed out waiting for image session recovery after ${waitTimeoutMs}ms`, {
+            cause: err,
+          });
+        }
+        const backoffMs = Math.min(err.retryAfterMs || 500, remaining);
         await new Promise<void>((resolve, reject) => {
           const sig = runtime.shutdownController.signal;
           if (sig.aborted) {
@@ -290,19 +311,24 @@ async function runSessionBitmapOp<T>(
           };
           sig.addEventListener('abort', onAbort, { once: true });
         });
+        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+          throw new RendererUnavailableError(`Timed out waiting for image session recovery after ${waitTimeoutMs}ms`, {
+            cause: err,
+          });
+        }
       }
 
       // Policy is 'wait': singleflight re-open remote session across concurrent thumbnail/thumbhash calls,
-      // bounded by the shared operation deadline.
+      // bounded by the shared operation deadline and remaining-time AbortSignal.
       await bitmap.getOrReopenRemote(attemptSessionId, () =>
         runtime.policyGate.execute(
           'thumbnail',
-          async (newUrl) => {
+          async (newUrl, reopenSignal) => {
             const opened = await runtime.httpClient.openImageSession(
               newUrl,
               bitmap.fallbackInput,
               bitmap.fallbackOptions,
-              runtime.shutdownController.signal,
+              reopenSignal,
             );
             return { sessionId: opened.sessionId, rendererUrl: newUrl };
           },
@@ -417,7 +443,8 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
       return runSessionBitmapOp(
         runtime,
         input,
-        (url, sessionId) => runtime.httpClient.generateSessionThumbnail(url, sessionId, options, output, signal),
+        (url, sessionId, opSignal) =>
+          runtime.httpClient.generateSessionThumbnail(url, sessionId, options, output, opSignal),
         (localBmp) => orig.generateThumbnail.apply(this, [localBmp, options, output]),
         () => orig.decodeImage.apply(this, [input.fallbackInput, input.fallbackOptions]),
       );
@@ -449,7 +476,7 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
       return runSessionBitmapOp(
         runtime,
         input,
-        (url, sessionId) => runtime.httpClient.generateSessionThumbhash(url, sessionId, options, signal),
+        (url, sessionId, opSignal) => runtime.httpClient.generateSessionThumbhash(url, sessionId, options, opSignal),
         (localBmp) => orig.generateThumbhash.apply(this, [localBmp, options]),
         () => orig.decodeImage.apply(this, [input.fallbackInput, input.fallbackOptions]),
       );
@@ -482,13 +509,15 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
   };
 
   proto.getEmbeddedImages = function (input: string, tagsOrOpts: unknown) {
-    const opts = Array.isArray(tagsOrOpts)
-      ? { tags: tagsOrOpts as string[] }
-      : (tagsOrOpts as { tags: string[] });
+    const candidate = Array.isArray(tagsOrOpts) ? { tags: tagsOrOpts } : tagsOrOpts;
+    const parsed = EmbeddedImagesOptionsSchema.safeParse(candidate);
+    if (!parsed.success) {
+      return orig.getEmbeddedImages.apply(this, [input, tagsOrOpts]);
+    }
     return runtime.policyGate.execute(
       'metadata',
       async (url) => {
-        const raw = await runtime.httpClient.getEmbeddedImages(url, input, opts, signal);
+        const raw = await runtime.httpClient.getEmbeddedImages(url, input, parsed.data, signal);
         const ctors = await runtime.resolveExifConstructors();
         return decodeWireValue(raw, ctors);
       },
@@ -506,10 +535,13 @@ export function patchMediaRepository(MediaRepositoryClass: AnyConstructor, runti
   };
 
   proto.copyTagGroup = function (tagGroup: string, source: string, target: string) {
-    const opts = { tagGroup };
+    const parsed = CopyTagGroupOptionsSchema.safeParse({ tagGroup });
+    if (!parsed.success) {
+      return orig.copyTagGroup.apply(this, [tagGroup, source, target]);
+    }
     return runtime.policyGate.execute(
       'thumbnail',
-      (url) => runtime.httpClient.copyTagGroup(url, source, target, opts, signal),
+      (url) => runtime.httpClient.copyTagGroup(url, source, target, parsed.data, signal),
       () => orig.copyTagGroup.apply(this, [tagGroup, source, target]),
     );
   };
@@ -551,13 +583,14 @@ export function patchMetadataRepository(MetadataRepositoryClass: AnyConstructor,
   };
 
   proto.extractBinaryTag = function (input: string, tagNameOrOpts: unknown) {
-    const opts =
-      typeof tagNameOrOpts === 'string'
-        ? { tagName: tagNameOrOpts }
-        : (tagNameOrOpts as { tagName: string });
+    const candidate = typeof tagNameOrOpts === 'string' ? { tagName: tagNameOrOpts } : tagNameOrOpts;
+    const parsed = ExtractBinaryTagOptionsSchema.safeParse(candidate);
+    if (!parsed.success) {
+      return orig.extractBinaryTag.apply(this, [input, tagNameOrOpts]);
+    }
     return runtime.policyGate.execute(
       'metadata',
-      (url) => runtime.httpClient.extractBinaryTag(url, input, opts, signal),
+      (url) => runtime.httpClient.extractBinaryTag(url, input, parsed.data, signal),
       () => orig.extractBinaryTag.apply(this, [input, tagNameOrOpts]),
     );
   };
@@ -606,8 +639,12 @@ export function patchStorageCore(StorageCoreClass: AnyConstructor, runtime: Plug
     }
 
     const resolveActive = (): VideoInterfacesShape => {
-      if (runtime.policyGate.getPolicy('video') !== 'local') {
-        const caps = runtime.health.getCapabilities();
+      const videoPolicy = runtime.policyGate.getPolicy('video');
+      if (videoPolicy !== 'local') {
+        const caps =
+          videoPolicy === 'wait'
+            ? runtime.health.getCapabilities() ?? runtime.health.getLastKnownCapabilities()
+            : runtime.health.getCapabilities();
         if (caps) {
           return caps.videoInterfaces;
         }

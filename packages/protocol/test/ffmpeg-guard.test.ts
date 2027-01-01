@@ -74,15 +74,29 @@ describe('validateFfmpegOptions', () => {
         ['-c:v', 'hevc_rkmpp', '-rc_mode', 'CQP', '-qp_init', '23', '-vf', 'scale_rkrga=w=1280:h=-2:format=nv12:afbc=1:async_depth=4'],
       ),
     ).toEqual({ ok: true });
+
+    // Stock QSV + AV1 mbr + thumbnail -bsf:<index>
+    expect(
+      validateFfmpegOptions(
+        ['-init_hw_device', 'qsv=hw,child_device=/dev/dri/renderD128', '-filter_hw_device', 'hw', '-hwaccel', 'qsv', '-async_depth', '4'],
+        ['-c:v', 'h264_qsv', '-vf', 'scale_qsv=w=1280:h=-2:async_depth=4:mode=hq:format=nv12', '-bsf:0', 'h264_metadata=colour_primaries=1'],
+      ),
+    ).toEqual({ ok: true });
+
+    expect(
+      validateFfmpegOptions([], ['-c:v', 'libsvtav1', '-svtav1-params', 'mbr=5000k:lp=4']),
+    ).toEqual({ ok: true });
   });
 
-  it('rejects file-producing filters, file-writing encoder params, URL schemes, and forbidden flags', () => {
+  it('rejects file-producing filters, stream-qualified encoder bypasses, URL schemes, and forbidden flags', () => {
     expect(() => validateFfmpegOptions(['-i', '/etc/passwd'], [])).toThrow(/Forbidden/i);
     expect(() => validateFfmpegOptions([], ['-filter_complex', 'movie=/etc/passwd'])).toThrow(/Forbidden/i);
     expect(() => validateFfmpegOptions([], ['-vf', 'metadata=mode=print:file=leak.txt'])).toThrow(/Disallowed/i);
     expect(() => validateFfmpegOptions([], ['-vf', 'movie=secret.jpg'])).toThrow(/Disallowed/i);
     expect(() => validateFfmpegOptions([], ['-x265-params', 'csv=out.csv'])).toThrow(/Disallowed encoder param/i);
+    expect(() => validateFfmpegOptions([], ['-x265-params:v', 'csv=out.csv'])).toThrow(/Disallowed/i);
     expect(() => validateFfmpegOptions([], ['-x264-params', 'stats=x264.log'])).toThrow(/Disallowed encoder param/i);
+    expect(() => validateFfmpegOptions([], ['-c:v libx264 -i /etc/passwd'])).toThrow(/multi-token/i);
     expect(() => validateFfmpegOptions([], ['-protocol_whitelist', 'file,http,tcp'])).toThrow(/Forbidden/i);
     expect(() => validateFfmpegOptions([], ['-passlogfile', 'evil.log'])).toThrow(/Forbidden/i);
     expect(() => validateFfmpegOptions([], ['/tmp/extra-output.mp4'])).toThrow(/positional/i);

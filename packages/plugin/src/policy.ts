@@ -76,7 +76,7 @@ export class PolicyGate {
 
   async execute<T>(
     domain: JobDomain,
-    remoteOp: (url: string) => Promise<T>,
+    remoteOp: (url: string, attemptSignal: AbortSignal) => Promise<T>,
     localOp: () => Promise<T>,
     deadlineOverrideMs?: number,
   ): Promise<T> {
@@ -92,18 +92,31 @@ export class PolicyGate {
           ? Date.now() + this.waitTimeoutMs
           : Number.POSITIVE_INFINITY;
 
+    let firstAttempt = true;
     while (true) {
       if (this.shutdownSignal.aborted) {
         throw createAbortError('Plugin shutting down');
       }
+      if (!firstAttempt && deadline !== Number.POSITIVE_INFINITY && Date.now() >= deadline) {
+        throw new RendererUnavailableError(`Timed out waiting for healthy renderer (${domain})`);
+      }
+      firstAttempt = false;
 
       const candidates = this.health.getHealthyRenderers();
       let sawBusy = false;
       let minRetryAfterMs = 1000;
 
       for (const url of candidates) {
+        const remainingForAttempt = deadline === Number.POSITIVE_INFINITY ? undefined : deadline - Date.now();
+        if (remainingForAttempt !== undefined && remainingForAttempt <= 0) {
+          throw new RendererUnavailableError(`Timed out waiting for healthy renderer (${domain})`);
+        }
+        const attemptSignal =
+          remainingForAttempt !== undefined
+            ? AbortSignal.any([this.shutdownSignal, AbortSignal.timeout(remainingForAttempt)])
+            : this.shutdownSignal;
         try {
-          const result = await remoteOp(url);
+          const result = await remoteOp(url, attemptSignal);
           this.health.markSuccess(url);
           return result;
         } catch (err) {
@@ -145,6 +158,9 @@ export class PolicyGate {
       if (sawBusy && this.health.getHealthyRenderers().length > 0) {
         const delayMs = deadline === Number.POSITIVE_INFINITY ? minRetryAfterMs : Math.min(minRetryAfterMs, remaining);
         await sleepWithSignal(Math.max(10, delayMs), this.shutdownSignal);
+        if (deadline !== Number.POSITIVE_INFINITY && Date.now() >= deadline) {
+          throw new RendererUnavailableError(`Timed out waiting for healthy renderer (${domain})`);
+        }
         continue;
       }
 

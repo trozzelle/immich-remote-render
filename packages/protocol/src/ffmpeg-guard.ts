@@ -62,6 +62,7 @@ const ALLOWED_INPUT_FLAGS = new Set([
   '-fpsprobesize',
   '-extra_hw_frames',
   '-hwaccel_flags',
+  '-async_depth',
   '-display_rotation',
   '-apply_cropping',
   '-skip_frame',
@@ -290,22 +291,30 @@ const ALLOWED_ENCODER_PARAM_KEYS = new Set([
   'hdr10-opt',
   'master-display',
   'max-cll',
+  'mbr',
 ]);
 
+const DYNAMIC_OUTPUT_BSF_RE = /^-bsf:(?:v|a|\d+)$/;
 const URL_SCHEME_RE = /(?:^|[\s=,'"])(?:https?|ftps?|rtsp|rtmp|file|concat|subfile|pipe|tee|tcp|udp|tls|srt|crypto|data|fd|cache|async):/i;
-const SAFE_DEVICE_RE = /^(?:[a-z0-9_]+(?:=[a-z0-9_]+)?(?::(?:\/dev\/dri\/renderD\d+|\/dev\/dri\/card\d+|[0-9]+))?|\/dev\/dri\/renderD\d+|\/dev\/dri\/card\d+|\d+)$/i;
+const SAFE_DEVICE_RE =
+  /^(?:(?:[a-z0-9_]+(?:=[a-z0-9_]+)?(?:(?:[:,](?:child_device=)?(?:\/dev\/dri\/renderD\d+|\/dev\/dri\/card\d+|[0-9]+))|@[a-z0-9_]+)?)|\/dev\/dri\/renderD\d+|\/dev\/dri\/card\d+|\d+)$/i;
 const SAFE_FILTER_ARG_RE = /^[A-Za-z0-9_.:=+|()\-*]+$/;
 const SAFE_ENCODER_VAL_RE = /^[A-Za-z0-9._+\-,()]+$/;
 const FORBIDDEN_FILTER_KEY_RE = /\b(?:file|filename|stats|log|csv|script|url|uri)\s*=/i;
 
-function tokenizeOptionEntry(entry: string): string[] {
+function tokenizeOptionEntry(entry: string, label: string): string[] {
+  // Match fluent-ffmpeg's custom option splitting (splits on spaces inside single-string flags)
+  // while rejecting multi-token injection or whitespace-embedded values.
   const trimmed = entry.trim();
   if (!trimmed) return [];
-  const spaceIdx = trimmed.indexOf(' ');
-  if (trimmed.startsWith('-') && spaceIdx > 0) {
-    return [trimmed.slice(0, spaceIdx), trimmed.slice(spaceIdx + 1).trim()];
+  if (!/\s/.test(trimmed)) {
+    return [trimmed];
   }
-  return [trimmed];
+  const parts = trimmed.split(/\s+/);
+  if (parts.length === 2 && parts[0]!.startsWith('-')) {
+    return parts;
+  }
+  throw new Error(`Disallowed multi-token FFmpeg option in ${label}: ${trimmed}`);
 }
 
 function validateFilterGraph(flag: string, expr: string): void {
@@ -363,7 +372,7 @@ function validateOptionList(rawOptions: string[], allowed: Set<string>, label: s
     if (entry.includes('\0') || entry.includes('\n') || entry.includes('\r')) {
       throw new Error(`Invalid control character in FFmpeg ${label}`);
     }
-    tokens.push(...tokenizeOptionEntry(entry));
+    tokens.push(...tokenizeOptionEntry(entry, label));
   }
 
   let i = 0;
@@ -376,7 +385,8 @@ function validateOptionList(rawOptions: string[], allowed: Set<string>, label: s
     if (FORBIDDEN_FLAGS.has(token) || FORBIDDEN_FLAGS.has(baseFlag)) {
       throw new Error(`Forbidden FFmpeg option in ${label}: ${token}`);
     }
-    if (!allowed.has(token) && !allowed.has(baseFlag)) {
+    const isAllowedDynamicBsf = label === 'outputOptions' && DYNAMIC_OUTPUT_BSF_RE.test(token);
+    if (!allowed.has(token) && !isAllowedDynamicBsf) {
       throw new Error(`Disallowed FFmpeg option in ${label}: ${token}`);
     }
 
@@ -395,19 +405,19 @@ function validateOptionList(rawOptions: string[], allowed: Set<string>, label: s
       throw new Error(`Disallowed URI/protocol in FFmpeg option ${token}`);
     }
 
-    if (DEVICE_VALUE_FLAGS.has(token)) {
+    if (DEVICE_VALUE_FLAGS.has(token) || DEVICE_VALUE_FLAGS.has(baseFlag)) {
       if (!SAFE_DEVICE_RE.test(value)) {
         throw new Error(`Disallowed device path in FFmpeg option ${token}: ${value}`);
       }
       continue;
     }
 
-    if (FILTER_FLAGS.has(token)) {
+    if (FILTER_FLAGS.has(token) || FILTER_FLAGS.has(baseFlag)) {
       validateFilterGraph(token, value);
       continue;
     }
 
-    if (ENCODER_PARAMS_FLAGS.has(token)) {
+    if (ENCODER_PARAMS_FLAGS.has(token) || ENCODER_PARAMS_FLAGS.has(baseFlag)) {
       validateEncoderParams(token, value);
       continue;
     }

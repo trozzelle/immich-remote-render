@@ -797,7 +797,7 @@ export class RendererHttpClient {
             outputPath,
             combinedSignal,
             `/v1/image/sessions/${encodeURIComponent(sessionId)}/thumbnail`,
-            Boolean(remoteOutputPath),
+            withRemoteOutput && Boolean(remoteOutputPath),
           ),
       });
     };

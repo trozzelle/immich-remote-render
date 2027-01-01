@@ -25,10 +25,10 @@ x-renderer-base: &renderer-base
     # Optional shared-mount fast path (uncomment with the matching volume below):
     # RENDERER_ALLOWED_ROOTS: /mnt/immich-data
     # RENDERER_ALLOWED_WRITE_ROOTS: /mnt/immich-data
-  tmpfs:
-    - /tmp/immich-remote-render:rw,noexec,nosuid
-  # volumes:
-  #   - /path/to/immich/library:/mnt/immich-data:ro
+  volumes:
+    # Disk-backed scratch volume (avoids RAM exhaustion on multi-GB video uploads/transcodes)
+    - renderer-tmp:/tmp/immich-remote-render
+    # - /path/to/immich/library:/mnt/immich-data:ro
 
 services:
   immich-remote-renderer-cpu:
@@ -54,3 +54,6 @@ services:
     container_name: immich_remote_renderer_vaapi
     devices:
       - /dev/dri:/dev/dri
+
+volumes:
+  renderer-tmp:

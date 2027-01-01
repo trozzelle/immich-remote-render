@@ -179,7 +179,15 @@ export class TempFileManager {
       (fsSync.constants.O_DIRECTORY ?? 0) |
       (fsSync.constants.O_NOFOLLOW ?? 0);
     const parentFh = await fs.open(parentDir, dirFlags);
-    const tmpTarget = `${targetPath}.irr.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    const targetName = path.basename(targetPath);
+    const tmpName = `${targetName}.irr.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    // On Linux, anchor creation/stat/rename/cleanup directly through the pinned directory fd
+    // (/proc/self/fd/<dirFd>/<name>) so ancestor directory swaps cannot redirect writes.
+    const procDirPrefix = process.platform === 'linux' ? `/proc/self/fd/${parentFh.fd}` : null;
+    const useProcAnchor = procDirPrefix !== null && fsSync.existsSync(procDirPrefix);
+    const anchorDir = useProcAnchor ? procDirPrefix : parentDir;
+    const anchoredTmp = path.join(anchorDir, tmpName);
+    const anchoredTarget = path.join(anchorDir, targetName);
     let fh: fs.FileHandle | undefined;
     try {
       const pinnedStat = await parentFh.stat();
@@ -187,6 +195,7 @@ export class TempFileManager {
         throw new Error('Direct-write parent is not a directory');
       }
       const verifyParentIdentity = async () => {
+        if (useProcAnchor) return;
         const currentParentStat = await fs.lstat(parentDir);
         if (
           currentParentStat.isSymbolicLink() ||
@@ -199,7 +208,7 @@ export class TempFileManager {
       await verifyParentIdentity();
 
       fh = await fs.open(
-        tmpTarget,
+        anchoredTmp,
         fsSync.constants.O_CREAT |
           fsSync.constants.O_EXCL |
           fsSync.constants.O_WRONLY |
@@ -210,16 +219,12 @@ export class TempFileManager {
       fh = undefined;
       await pipeline(fsSync.createReadStream(sourcePath), ws, signal ? { signal } : undefined);
 
-      if (signal?.aborted) {
-        throw signal.reason ?? new Error('Direct write aborted before publish');
-      }
-
-      const stat = await fs.lstat(tmpTarget);
+      const stat = await fs.lstat(anchoredTmp);
       if (stat.isSymbolicLink() || !stat.isFile()) {
         throw new Error('Refusing to rename non-regular temp output');
       }
       try {
-        const targetStat = await fs.lstat(targetPath);
+        const targetStat = await fs.lstat(anchoredTarget);
         if (targetStat.isSymbolicLink()) {
           throw new Error('Symlinks are not permitted at direct-write target');
         }
@@ -233,11 +238,15 @@ export class TempFileManager {
       if (options?.verifyContained) {
         await options.verifyContained(parentDir);
       }
-      await fs.rename(tmpTarget, targetPath);
+      // Synchronous cancellation check immediately before atomic rename publication.
+      if (signal?.aborted) {
+        throw signal.reason ?? new Error('Direct write aborted before publish');
+      }
+      await fs.rename(anchoredTmp, anchoredTarget);
       return stat.size;
     } catch (error) {
       await fh?.close().catch(() => {});
-      await fs.rm(tmpTarget, { force: true }).catch(() => {});
+      await fs.rm(anchoredTmp, { force: true }).catch(() => {});
       throw error;
     } finally {
       await parentFh.close().catch(() => {});

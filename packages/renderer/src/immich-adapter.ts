@@ -17,6 +17,7 @@ import type {
 import type { BitmapHandle, MediaExecutor } from './executor.js';
 import { createImmichLoggerAdapter, type StructuredLogger } from './logger.js';
 import {
+  collectBoundedFfmpegOutput,
   type FfmpegCommandLike,
   type FluentFfmpegLike,
   installCancellableFluentFfprobe,
@@ -335,29 +336,21 @@ export async function createImmichRuntimeExecutor(
       if (typeof mediaRepo.configureFfmpegCall !== 'function') {
         return mediaRepo.getVideoFrame(inputPath, options);
       }
-      const chunks: Buffer[] = [];
-      const output = new Writable({
-        write(chunk: Buffer, _encoding, callback) {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          callback();
+      const normalized: TranscodeOptions = {
+        ...(options as Partial<TranscodeOptions>),
+        inputOptions: (options.inputOptions as string[] | undefined) ?? [],
+        outputOptions: (options.outputOptions as string[] | undefined) ?? [],
+        twoPass: false,
+        progress: (options.progress as TranscodeOptions['progress'] | undefined) ?? {
+          frameCount: 0,
+          percentInterval: 10,
         },
-      });
-      await transcodeWithSignal(
-        inputPath,
-        output,
-        {
-          ...(options as Partial<TranscodeOptions>),
-          inputOptions: (options.inputOptions as string[] | undefined) ?? [],
-          outputOptions: (options.outputOptions as string[] | undefined) ?? [],
-          twoPass: false,
-          progress: (options.progress as TranscodeOptions['progress'] | undefined) ?? {
-            frameCount: 0,
-            percentInterval: 10,
-          },
-        },
+      };
+      return collectBoundedFfmpegOutput(
+        probeContextStore,
+        (output) => mediaRepo.configureFfmpegCall!(inputPath, output, normalized),
         signal,
       );
-      return Buffer.concat(chunks);
     },
     async probe(inputPath, options, signal) {
       assertNotAborted(signal);

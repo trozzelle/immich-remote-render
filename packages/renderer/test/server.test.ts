@@ -670,6 +670,59 @@ describe('renderer HTTP server', () => {
     });
     expect(recoveryRes.status).toBe(200);
 
+    // 6c. Shared-mount read pinning resists post-validation symlink swap outside allowedRoots
+    const swapTarget = path.join(readRoot, 'swap-race.mp4');
+    const outsideSecret = path.join(rootTmp, 'read-secret.txt');
+    await fs.writeFile(swapTarget, Buffer.from('ORIGINAL-SAFE-MEDIA'));
+    await fs.writeFile(outsideSecret, Buffer.from('OUTSIDE-SECRET-DATA'));
+    let observedInputContent = '';
+    (executor.transcode as ReturnType<typeof vi.fn>).mockImplementationOnce(async (inPath: string, outPath: string) => {
+      // Simulate concurrent shared-mount attacker swapping the original pathname for a symlink outside allowedRoots
+      await fs.unlink(swapTarget);
+      await fs.symlink(outsideSecret, swapTarget);
+      observedInputContent = (await fs.readFile(inPath)).toString('utf8');
+      await fs.writeFile(outPath, Buffer.from('ok'));
+    });
+    const pinnedReadRes = await fetch(`${base}/v1/video/transcode`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: swapTarget,
+        options: { inputOptions: [], outputOptions: [] },
+      }),
+    });
+    expect(pinnedReadRes.status).toBe(200);
+    expect(observedInputContent).toBe('ORIGINAL-SAFE-MEDIA');
+
+    // 6d. /v1/video/frame rejects multi-frame options and injects -frames:v 1 when omitted
+    const multiFrameRes = await fetch(`${base}/v1/video/frame`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'video.mp4'),
+        options: { inputOptions: [], outputOptions: ['-vframes 5'] },
+      }),
+    });
+    expect(multiFrameRes.status).toBe(400);
+
+    let capturedFrameOpts: Record<string, unknown> | undefined;
+    (executor.getVideoFrame as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      async (_inPath: string, opts: Record<string, unknown>) => {
+        capturedFrameOpts = opts;
+        return Buffer.from('single-frame');
+      },
+    );
+    const defaultFrameRes = await fetch(`${base}/v1/video/frame`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'video.mp4'),
+        options: { inputOptions: [], outputOptions: ['-f image2pipe'] },
+      }),
+    });
+    expect(defaultFrameRes.status).toBe(200);
+    expect(capturedFrameOpts?.outputOptions).toEqual(['-f image2pipe', '-frames:v 1']);
+
     // 7. sendRouteError redacts secrets in remotePath
     const redactedErrRes = await fetch(`${base}/v1/video/probe`, {
       method: 'POST',

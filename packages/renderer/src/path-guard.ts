@@ -6,6 +6,16 @@ export type PathResolutionResult =
   | { ok: true; path: string }
   | { ok: false; status: 403 | 409; reason: string };
 
+export interface PinnedReadableFile {
+  handle: fs.FileHandle;
+  canonicalPath: string;
+  close(): Promise<void>;
+}
+
+export type PinnedReadResult =
+  | { ok: true; file: PinnedReadableFile }
+  | { ok: false; status: 403 | 409; reason: string };
+
 function isWithinRoot(candidate: string, root: string): boolean {
   if (candidate === root) return true;
   if (root === path.sep) return candidate.startsWith(path.sep);
@@ -80,6 +90,136 @@ export class PathGuard {
       }
       if (code === 'EACCES' || code === 'EPERM') {
         return { ok: false, status: 403, reason: 'Permission denied' };
+      }
+      return { ok: false, status: 409, reason: 'Remote path is not accessible' };
+    }
+  }
+
+  /**
+   * Opens and pins a readable regular file strictly inside allowedRoots so concurrent
+   * shared-mount writers cannot swap path components between validation and execution.
+   */
+  async openContainedReadableFile(inputPath: string): Promise<PinnedReadResult> {
+    const resolved = await this.resolveReadablePath(inputPath);
+    if (!resolved.ok) {
+      return resolved;
+    }
+
+    const canonical = resolved.path;
+    const matchedRoot = [...this.allowedRoots]
+      .filter((root) => isWithinRoot(canonical, root))
+      .sort((a, b) => b.length - a.length)[0];
+    if (!matchedRoot) {
+      return { ok: false, status: 403, reason: 'Path escapes allowed read roots' };
+    }
+
+    const rel = path.relative(matchedRoot, canonical);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      return { ok: false, status: 403, reason: 'Path must refer to a file inside allowed read roots' };
+    }
+    const segments = rel.split(path.sep).filter(Boolean);
+    if (segments.length === 0) {
+      return { ok: false, status: 403, reason: 'Path must refer to a file inside allowed read roots' };
+    }
+
+    const oNofollow = fsConstants.O_NOFOLLOW ?? 0;
+    const oDirectory = fsConstants.O_DIRECTORY ?? 0;
+    const oNonblock = fsConstants.O_NONBLOCK ?? 0;
+
+    if (process.platform === 'linux') {
+      let dirHandle: fs.FileHandle | undefined;
+      let fileHandle: fs.FileHandle | undefined;
+      try {
+        dirHandle = await fs.open(matchedRoot, fsConstants.O_RDONLY | oDirectory | oNofollow);
+        for (let i = 0; i < segments.length - 1; i++) {
+          const nextDir = await fs.open(
+            `/proc/self/fd/${dirHandle.fd}/${segments[i]!}`,
+            fsConstants.O_RDONLY | oDirectory | oNofollow,
+          );
+          await dirHandle.close();
+          dirHandle = nextDir;
+        }
+        const leaf = segments[segments.length - 1]!;
+        fileHandle = await fs.open(
+          `/proc/self/fd/${dirHandle.fd}/${leaf}`,
+          fsConstants.O_RDONLY | oNofollow | oNonblock,
+        );
+        await dirHandle.close();
+        dirHandle = undefined;
+
+        const st = await fileHandle.stat();
+        if (!st.isFile()) {
+          await fileHandle.close();
+          return { ok: false, status: 403, reason: 'Remote path must be a regular file' };
+        }
+
+        const fdReal = await fs.realpath(`/proc/self/fd/${fileHandle.fd}`);
+        if (!isAnyRoot(fdReal, this.allowedRoots)) {
+          await fileHandle.close();
+          return { ok: false, status: 403, reason: 'Pinned file escapes allowed read roots' };
+        }
+
+        const pinnedHandle = fileHandle;
+        fileHandle = undefined;
+        return {
+          ok: true,
+          file: {
+            handle: pinnedHandle,
+            canonicalPath: fdReal,
+            close: () => pinnedHandle.close(),
+          },
+        };
+      } catch (error) {
+        await fileHandle?.close().catch(() => {});
+        await dirHandle?.close().catch(() => {});
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          return { ok: false, status: 409, reason: 'Remote path does not exist or is not accessible' };
+        }
+        if (code === 'ELOOP' || code === 'ENOTDIR' || code === 'EISDIR' || code === 'EACCES' || code === 'EPERM') {
+          return { ok: false, status: 403, reason: 'Remote path failed containment verification' };
+        }
+        return { ok: false, status: 409, reason: 'Remote path is not accessible' };
+      }
+    }
+
+    let fileHandle: fs.FileHandle | undefined;
+    try {
+      fileHandle = await fs.open(canonical, fsConstants.O_RDONLY | oNofollow | oNonblock);
+      const st = await fileHandle.stat();
+      if (!st.isFile()) {
+        await fileHandle.close();
+        return { ok: false, status: 403, reason: 'Remote path must be a regular file' };
+      }
+      const lstat = await fs.lstat(canonical);
+      if (lstat.isSymbolicLink() || lstat.dev !== st.dev || lstat.ino !== st.ino) {
+        await fileHandle.close();
+        return { ok: false, status: 403, reason: 'Remote path changed during containment verification' };
+      }
+      const rechecked = await fs.realpath(canonical);
+      if (!isAnyRoot(rechecked, this.allowedRoots)) {
+        await fileHandle.close();
+        return { ok: false, status: 403, reason: 'Pinned file escapes allowed read roots' };
+      }
+
+      const pinnedHandle = fileHandle;
+      fileHandle = undefined;
+      return {
+        ok: true,
+        file: {
+          handle: pinnedHandle,
+          canonicalPath: rechecked,
+          close: () => pinnedHandle.close(),
+        },
+      };
+    } catch (error) {
+      await fileHandle?.close().catch(() => {});
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        return { ok: false, status: 409, reason: 'Remote path does not exist or is not accessible' };
+      }
+      if (code === 'ELOOP' || code === 'ENOTDIR' || code === 'EISDIR' || code === 'EACCES' || code === 'EPERM') {
+        return { ok: false, status: 403, reason: 'Remote path failed containment verification' };
       }
       return { ok: false, status: 409, reason: 'Remote path is not accessible' };
     }

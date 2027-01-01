@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  collectBoundedFfmpegOutput,
   type FfmpegCommandLike,
   installCancellableFluentFfprobe,
   parseFfprobeIniOutput,
@@ -14,6 +15,7 @@ import {
   runCancellableFfmpegCommand,
   runManagedFfmpegPass,
 } from '../src/subprocess.js';
+import { PayloadTooLargeError } from '../src/temp-files.js';
 
 function isPidAlive(pid: number): boolean {
   try {
@@ -189,9 +191,14 @@ describe('renderer subprocess cancellation', () => {
       run(): void {
         // Simulate fluent-ffmpeg launching a parallel instance-level cmd.ffprobe() when progress listeners exist
         this.ffprobe(() => {});
-        const proc = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 60);'], {
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
+        const proc = spawn(
+          process.execPath,
+          [
+            '-e',
+            `const fs=require("node:fs"); const t=setInterval(()=>{ if (fs.existsSync(${JSON.stringify(pidFile)})) { clearInterval(t); process.exit(0); } }, 10);`,
+          ],
+          { stdio: ['ignore', 'pipe', 'pipe'] },
+        );
         this.ffmpegProc = proc;
         this.emit('start', 'ffmpeg fake');
         proc.once('close', (code) => {
@@ -204,19 +211,114 @@ describe('renderer subprocess cancellation', () => {
     try {
       expect(installCancellableFluentFfprobe(FakeFluentFfmpeg as unknown as { prototype: Record<string, unknown> }, store)).toBe(true);
 
-      // Even when ffmpeg finishes cleanly before the hung auxiliary probe,
-      // runManagedFfmpegPass must kill and await the auxiliary probe before resolving!
-      const ac = new AbortController();
-      await runManagedFfmpegPass(store, () => new FakeFluentFfmpeg(), ac.signal, {
+      // 1. Even when ffmpeg finishes cleanly before the hung auxiliary probe,
+      //    runManagedFfmpegPass must kill and await the auxiliary probe before resolving.
+      const ac1 = new AbortController();
+      await runManagedFfmpegPass(store, () => new FakeFluentFfmpeg(), ac1.signal, {
         killGraceMs: 50,
         ffprobeCommand: fakeFfprobePath,
       });
 
-      const recordedPid = Number.parseInt((await fs.readFile(pidFile, 'utf8')).trim(), 10);
-      expect(recordedPid).toBeGreaterThan(0);
-      expect(isPidAlive(recordedPid)).toBe(false);
+      const recordedPid1 = Number.parseInt((await fs.readFile(pidFile, 'utf8')).trim(), 10);
+      expect(recordedPid1).toBeGreaterThan(0);
+      expect(isPidAlive(recordedPid1)).toBe(false);
+
+      // 2. Explicit parent cancellation must kill and await BOTH a hung ffmpegProc AND
+      //    its hung auxiliary cmd.ffprobe() before rejecting.
+      await fs.rm(pidFile, { force: true });
+      let hungFfmpegPid = 0;
+      class HungFluentFfmpeg extends FakeFluentFfmpeg {
+        override run(): void {
+          this.ffprobe(() => {});
+          const proc = spawn(
+            process.execPath,
+            ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'],
+            { stdio: ['ignore', 'pipe', 'pipe'] },
+          );
+          hungFfmpegPid = proc.pid ?? 0;
+          this.ffmpegProc = proc;
+          this.emit('start', 'ffmpeg hung');
+          proc.once('close', (code, sig) => {
+            if (code === 0 && !sig) this.emit('end');
+            else this.emit('error', new Error(`killed ${sig ?? code}`));
+          });
+        }
+      }
+
+      const ac2 = new AbortController();
+      const abortWatcher = setInterval(() => {
+        void fs
+          .access(pidFile)
+          .then(() => {
+            clearInterval(abortWatcher);
+            ac2.abort();
+          })
+          .catch(() => {});
+      }, 10);
+      try {
+        await expect(
+          runManagedFfmpegPass(store, () => new HungFluentFfmpeg(), ac2.signal, {
+            killGraceMs: 50,
+            ffprobeCommand: fakeFfprobePath,
+          }),
+        ).rejects.toThrow();
+      } finally {
+        clearInterval(abortWatcher);
+      }
+
+      expect(hungFfmpegPid).toBeGreaterThan(0);
+      expect(isPidAlive(hungFfmpegPid)).toBe(false);
+      const recordedPid2 = Number.parseInt((await fs.readFile(pidFile, 'utf8')).trim(), 10);
+      expect(recordedPid2).toBeGreaterThan(0);
+      expect(isPidAlive(recordedPid2)).toBe(false);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('aborts and reaps FFmpeg with PayloadTooLargeError when extracted video frame exceeds maxBytes', async () => {
+    const store = new AsyncLocalStorage<ProbeRunContext>();
+    let floodPid = 0;
+
+    class FloodingFfmpegCmd extends EventEmitter implements FfmpegCommandLike {
+      ffmpegProc?: ChildProcess;
+      constructor(private readonly out: NodeJS.WritableStream) {
+        super();
+      }
+      kill(sig: string): this {
+        this.ffmpegProc?.kill(sig as NodeJS.Signals);
+        return this;
+      }
+      run(): void {
+        const proc = spawn(
+          process.execPath,
+          ['-e', 'process.on("SIGTERM", () => {}); const b = Buffer.alloc(4096, 0x61); setInterval(() => process.stdout.write(b), 5);'],
+          { stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        floodPid = proc.pid ?? 0;
+        this.ffmpegProc = proc;
+        this.emit('start', 'ffmpeg flood');
+        proc.stdout.pipe(this.out);
+        this.out.on('error', () => {
+          proc.stdout.unpipe(this.out);
+        });
+        proc.once('close', (code, sig) => {
+          if (code === 0 && !sig) this.emit('end');
+          else this.emit('error', new Error(`killed ${sig ?? code}`));
+        });
+      }
+    }
+
+    const err = await collectBoundedFfmpegOutput(
+      store,
+      (out) => new FloodingFfmpegCmd(out),
+      undefined,
+      { maxBytes: 1024, killGraceMs: 50 },
+    ).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(PayloadTooLargeError);
+    expect((err as PayloadTooLargeError).statusCode).toBe(413);
+    expect(floodPid).toBeGreaterThan(0);
+    expect(isPidAlive(floodPid)).toBe(false);
   });
 });

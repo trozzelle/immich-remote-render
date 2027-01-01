@@ -1,7 +1,10 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { Writable } from 'node:stream';
+import { PayloadTooLargeError } from './temp-files.js';
 
 export const DEFAULT_KILL_GRACE_MS = 3_000;
+export const DEFAULT_MAX_VIDEO_FRAME_BYTES = 32 * 1024 * 1024;
 
 export interface CancellableChildProcessOptions {
   signal?: AbortSignal;
@@ -450,6 +453,64 @@ export async function runManagedFfmpegPass(
     if (pendingProbes.size > 0) {
       await Promise.allSettled(pendingProbes);
     }
+    signal?.removeEventListener('abort', onParentAbort);
+  }
+}
+
+export async function collectBoundedFfmpegOutput(
+  probeContextStore: AsyncLocalStorage<ProbeRunContext>,
+  createCmd: (output: Writable) => FfmpegCommandLike,
+  signal?: AbortSignal,
+  options?: { maxBytes?: number; killGraceMs?: number; ffprobeCommand?: string },
+): Promise<Buffer> {
+  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_VIDEO_FRAME_BYTES;
+  const frameAbort = new AbortController();
+  const onParentAbort = () => frameAbort.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) {
+      frameAbort.abort(signal.reason);
+    } else {
+      signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let overflowError: PayloadTooLargeError | undefined;
+
+  const output = new Writable({
+    write(chunk: Buffer | Uint8Array, _encoding, callback) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        overflowError = new PayloadTooLargeError(
+          maxBytes,
+          `Extracted video frame exceeds maximum allowed size of ${maxBytes} bytes`,
+        );
+        frameAbort.abort(overflowError);
+        callback(overflowError);
+        return;
+      }
+      chunks.push(buf);
+      callback();
+    },
+  });
+
+  try {
+    await runManagedFfmpegPass(probeContextStore, () => createCmd(output), frameAbort.signal, {
+      killGraceMs: options?.killGraceMs,
+      ffprobeCommand: options?.ffprobeCommand,
+    });
+    if (overflowError) {
+      throw overflowError;
+    }
+    return Buffer.concat(chunks);
+  } catch (err) {
+    if (overflowError) {
+      throw overflowError;
+    }
+    throw err;
+  } finally {
     signal?.removeEventListener('abort', onParentAbort);
   }
 }

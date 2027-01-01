@@ -287,32 +287,38 @@ export async function handleExifCopyTagGroup(
       const body = await readJsonBody(req, CopyTagGroupPathBodySchema, signal);
       remoteOutputPath = await validateOptionalWritePath(ctx.pathGuard, body.remoteOutputPath);
 
-      const resolvedSource = await ctx.pathGuard.resolveReadablePath(body.remoteSourcePath);
-      if (!resolvedSource.ok) {
+      const openedSource = await ctx.pathGuard.openContainedReadableFile(body.remoteSourcePath);
+      if (!openedSource.ok) {
         throw new HttpRouteError(
-          resolvedSource.status,
-          resolvedSource.status === 409 ? 'PATH_NOT_ACCESSIBLE' : 'FORBIDDEN',
-          resolvedSource.reason,
+          openedSource.status,
+          openedSource.status === 409 ? 'PATH_NOT_ACCESSIBLE' : 'FORBIDDEN',
+          openedSource.reason,
           { remotePath: body.remoteSourcePath },
         );
       }
+      const pinnedSource = await ctx.tempFiles.exposePinnedReadableFile(openedSource.file, signal);
+      cleanupSource = pinnedSource.cleanup;
 
-      const resolvedTarget = await ctx.pathGuard.resolveReadablePath(body.remoteTargetPath);
-      if (!resolvedTarget.ok) {
+      const openedTarget = await ctx.pathGuard.openContainedReadableFile(body.remoteTargetPath);
+      if (!openedTarget.ok) {
         throw new HttpRouteError(
-          resolvedTarget.status,
-          resolvedTarget.status === 409 ? 'PATH_NOT_ACCESSIBLE' : 'FORBIDDEN',
-          resolvedTarget.reason,
+          openedTarget.status,
+          openedTarget.status === 409 ? 'PATH_NOT_ACCESSIBLE' : 'FORBIDDEN',
+          openedTarget.reason,
           { remotePath: body.remoteTargetPath },
         );
       }
-
-      const targetWork = await ctx.tempFiles.copyToTemp(resolvedTarget.path);
-      cleanupTarget = targetWork.cleanup;
+      const pinnedTarget = await ctx.tempFiles.exposePinnedReadableFile(openedTarget.file, signal);
+      try {
+        const targetWork = await ctx.tempFiles.copyToTemp(pinnedTarget.path, openedTarget.file.canonicalPath);
+        cleanupTarget = targetWork.cleanup;
+        targetPath = targetWork.path;
+      } finally {
+        await pinnedTarget.cleanup().catch(() => {});
+      }
 
       tagGroup = body.tagGroup;
-      sourcePath = resolvedSource.path;
-      targetPath = targetWork.path;
+      sourcePath = pinnedSource.path;
     } else if (contentType.includes('multipart/form-data')) {
       const rawRemoteOutput = decodeRemoteOutputPathHeader(getHeaderString(req, 'x-irr-remote-output-path'));
       remoteOutputPath = await validateOptionalWritePath(ctx.pathGuard, rawRemoteOutput);

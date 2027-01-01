@@ -33,6 +33,35 @@ function assertSafeFfmpegOptions(inputOptions: string[], outputOptions: string[]
   }
 }
 
+const FRAME_COUNT_FLAG_RE = /^(?:-vframes|-frames(?::[^\s]+)?)$/;
+
+function enforceSingleFrameOptions(outputOptions: string[]): string[] {
+  let hasSingleFrame = false;
+  for (let i = 0; i < outputOptions.length; i++) {
+    const raw = outputOptions[i]!.trim();
+    if (!raw) continue;
+    const spaceIdx = raw.indexOf(' ');
+    if (spaceIdx > 0) {
+      const flag = raw.slice(0, spaceIdx);
+      const val = raw.slice(spaceIdx + 1).trim();
+      if (FRAME_COUNT_FLAG_RE.test(flag)) {
+        if (val !== '1') {
+          throw new HttpRouteError(400, 'BAD_REQUEST', `Video frame extraction requires single-frame count (got ${flag} ${val})`);
+        }
+        hasSingleFrame = true;
+      }
+    } else if (FRAME_COUNT_FLAG_RE.test(raw)) {
+      const nextVal = outputOptions[i + 1]?.trim();
+      if (nextVal !== '1') {
+        throw new HttpRouteError(400, 'BAD_REQUEST', `Video frame extraction requires single-frame count (got ${raw} ${nextVal ?? ''})`);
+      }
+      hasSingleFrame = true;
+      i += 1;
+    }
+  }
+  return hasSingleFrame ? [...outputOptions] : [...outputOptions, '-frames:v 1'];
+}
+
 export async function handleVideoTranscode(req: IncomingMessage, res: ServerResponse, ctx: RouteContext): Promise<void> {
   const startedAtMs = Date.now();
   const { signal, cleanup: cleanupTimer } = createRequestAbortController(req, res, ctx.config.videoTimeoutMs);
@@ -68,10 +97,12 @@ export async function handleVideoFrame(req: IncomingMessage, res: ServerResponse
     const input = await resolveSingleInput(req, ctx, VideoFrameOptionsSchema, { optionalOptions: true, signal });
     cleanupInput = input.cleanup;
 
-    assertSafeFfmpegOptions(input.options.inputOptions ?? [], input.options.outputOptions ?? []);
+    const safeOutputOptions = enforceSingleFrameOptions(input.options.outputOptions ?? []);
+    assertSafeFfmpegOptions(input.options.inputOptions ?? [], safeOutputOptions);
+    const frameOptions = { ...input.options, outputOptions: safeOutputOptions };
 
     const frameBuffer = await runWithSemaphore(ctx.semaphores.video, signal, () =>
-      runMediaOp(signal, () => ctx.executor.getVideoFrame(input.inputPath, input.options, signal)),
+      runMediaOp(signal, () => ctx.executor.getVideoFrame(input.inputPath, frameOptions, signal)),
     );
 
     sendBinaryBuffer(res, ctx, frameBuffer);

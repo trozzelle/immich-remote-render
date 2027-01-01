@@ -4,13 +4,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import type { PinnedReadableFile } from './path-guard.js';
 
 export class PayloadTooLargeError extends Error {
   readonly statusCode = 413 as const;
   readonly code = 'PAYLOAD_TOO_LARGE' as const;
 
-  constructor(maxBytes: number) {
-    super(`Upload exceeds maximum allowed size of ${maxBytes} bytes`);
+  constructor(maxBytes: number, message?: string) {
+    super(message ?? `Upload exceeds maximum allowed size of ${maxBytes} bytes`);
     this.name = 'PayloadTooLargeError';
   }
 }
@@ -45,11 +46,15 @@ export class TempFileManager {
   ) {}
 
   async init(): Promise<void> {
-    await fs.mkdir(this.tmpDir, { recursive: true });
+    await fs.mkdir(this.tmpDir, { recursive: true, mode: 0o700 });
     const entries = await fs.readdir(this.tmpDir, { withFileTypes: true });
     await Promise.all(
       entries
-        .filter((entry) => entry.isFile() && (entry.name.endsWith('.irr.tmp') || entry.name.startsWith('irr-')))
+        .filter(
+          (entry) =>
+            (entry.isFile() || entry.isSymbolicLink()) &&
+            (entry.name.endsWith('.irr.tmp') || entry.name.startsWith('irr-')),
+        )
         .map((entry) => fs.rm(path.join(this.tmpDir, entry.name), { force: true })),
     );
   }
@@ -68,6 +73,53 @@ export class TempFileManager {
         await fs.rm(filePath, { force: true });
       },
     };
+  }
+
+  /**
+   * Exposes a pinned readable FileHandle at a private extension-preserving path in tmpDir:
+   * - On Linux: creates a private symlink to `/proc/<pid>/fd/<fd>` (zero-copy, TOCTOU-free)
+   *   and keeps the FileHandle open until cleanup().
+   * - On non-Linux: copies directly from the pinned FileHandle into a private temp snapshot
+   *   and closes the handle immediately.
+   */
+  async exposePinnedReadableFile(pinned: PinnedReadableFile, signal?: AbortSignal): Promise<TempFileHandle> {
+    if (process.platform === 'linux') {
+      const linkPath = this.createTempPath(pinned.canonicalPath, '.pin');
+      try {
+        await fs.symlink(`/proc/${process.pid}/fd/${pinned.handle.fd}`, linkPath);
+      } catch (error) {
+        await pinned.close().catch(() => {});
+        throw error;
+      }
+      return {
+        path: linkPath,
+        bytes: 0,
+        cleanup: async () => {
+          await fs.rm(linkPath, { force: true }).catch(() => {});
+          await pinned.close().catch(() => {});
+        },
+      };
+    }
+
+    const snapPath = this.createTempPath(pinned.canonicalPath, '.pin');
+    try {
+      const rs = pinned.handle.createReadStream({ autoClose: false });
+      const ws = fsSync.createWriteStream(snapPath, { mode: 0o600 });
+      await pipeline(rs, ws, signal ? { signal } : undefined);
+      const stat = await fs.stat(snapPath);
+      await pinned.close().catch(() => {});
+      return {
+        path: snapPath,
+        bytes: stat.size,
+        cleanup: async () => {
+          await fs.rm(snapPath, { force: true }).catch(() => {});
+        },
+      };
+    } catch (error) {
+      await pinned.close().catch(() => {});
+      await fs.rm(snapPath, { force: true }).catch(() => {});
+      throw error;
+    }
   }
 
   async copyToTemp(sourcePath: string, filenameOrExt?: string): Promise<TempFileHandle> {

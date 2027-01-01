@@ -266,22 +266,23 @@ export async function resolveSingleInput<TSchema extends z.ZodTypeAny>(
     }
 
     const remoteOutputPath = await validateOptionalWritePath(ctx.pathGuard, body.remoteOutputPath);
-    const resolvedRead = await ctx.pathGuard.resolveReadablePath(body.remotePath);
-    if (!resolvedRead.ok) {
+    const openedRead = await ctx.pathGuard.openContainedReadableFile(body.remotePath);
+    if (!openedRead.ok) {
       throw new HttpRouteError(
-        resolvedRead.status,
-        resolvedRead.status === 409 ? 'PATH_NOT_ACCESSIBLE' : 'FORBIDDEN',
-        resolvedRead.reason,
+        openedRead.status,
+        openedRead.status === 409 ? 'PATH_NOT_ACCESSIBLE' : 'FORBIDDEN',
+        openedRead.reason,
         { remotePath: body.remotePath },
       );
     }
 
+    const pinnedHandle = await ctx.tempFiles.exposePinnedReadableFile(openedRead.file, opts?.signal);
     return {
-      inputPath: resolvedRead.path,
+      inputPath: pinnedHandle.path,
       options: parsedOptions,
       remoteOutputPath,
       outputExt: body.outputExt,
-      cleanup: async () => {},
+      cleanup: pinnedHandle.cleanup,
     };
   }
 

@@ -11,6 +11,7 @@ import {
   installCancellableFluentFfprobe,
   parseFfprobeIniOutput,
   type ProbeRunContext,
+  runBoundedProbePackets,
   runCancellableChildProcess,
   runCancellableFfmpegCommand,
   runManagedFfmpegPass,
@@ -370,5 +371,27 @@ describe('renderer subprocess cancellation', () => {
     ).catch((e: unknown) => e);
     expect(callbackErr).toBeInstanceOf(PayloadTooLargeError);
     expect((callbackErr as PayloadTooLargeError).message).toContain('packet limit exceeded');
+
+    // 4. Discarded keyframes (KD) count toward total parsed-packet limit and kill/reap the child on overflow
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'irr-kd-pkt-'));
+    const pidFile = path.join(tmpDir, 'kd.pid');
+    try {
+      const kdErr = await runBoundedProbePackets(
+        process.execPath,
+        [
+          '-e',
+          `const fs=require("node:fs"); process.on("SIGTERM",()=>{}); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); const chunk = "10,5,KD\\n".repeat(50); setInterval(()=>process.stdout.write(chunk), 5);`,
+        ],
+        { maxPackets: 20, killGraceMs: 40 },
+      ).catch((e: unknown) => e);
+
+      expect(kdErr).toBeInstanceOf(PayloadTooLargeError);
+      expect((kdErr as PayloadTooLargeError).statusCode).toBe(413);
+      const kdPid = Number.parseInt((await fs.readFile(pidFile, 'utf8')).trim(), 10);
+      expect(kdPid).toBeGreaterThan(0);
+      expect(isPidAlive(kdPid)).toBe(false);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

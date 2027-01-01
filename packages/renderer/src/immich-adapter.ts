@@ -18,16 +18,13 @@ import type { BitmapHandle, MediaExecutor } from './executor.js';
 import { createImmichLoggerAdapter, type StructuredLogger } from './logger.js';
 import {
   collectBoundedFfmpegOutput,
-  DEFAULT_MAX_PACKET_LINE_BYTES,
-  DEFAULT_MAX_PROBE_PACKETS,
   type FfmpegCommandLike,
   type FluentFfmpegLike,
   installCancellableFluentFfprobe,
   type ProbeRunContext,
-  runCancellableChildProcess,
+  runBoundedProbePackets,
   runManagedFfmpegPass,
 } from './subprocess.js';
-import { PayloadTooLargeError } from './temp-files.js';
 
 interface FfmpegChainableCommand extends FfmpegCommandLike {
   addOptions(...options: string[]): this;
@@ -257,35 +254,7 @@ export async function createImmichRuntimeExecutor(
       return mediaRepo.probePackets(inputPath, streamIndex);
     }
 
-    let totalDuration = 0;
-    const keyframePts: number[] = [];
-    const keyframeAccDuration: number[] = [];
-    const keyframeOwnDuration: number[] = [];
-    const postDiscard: { pts: number; duration: number }[] = [];
-    const parseLine = (line: string) => {
-      if (!line) return;
-      const [ptsStr, durationStr, flags] = line.split(',', 3);
-      const pts = Number.parseInt(ptsStr ?? '');
-      const duration = Number.parseInt(durationStr ?? '');
-      if (Number.isNaN(pts) || Number.isNaN(duration) || !flags) return;
-      totalDuration += duration;
-      if (flags[1] !== 'D') {
-        if (postDiscard.length >= DEFAULT_MAX_PROBE_PACKETS) {
-          throw new PayloadTooLargeError(
-            DEFAULT_MAX_PROBE_PACKETS,
-            `Video packet scan exceeds maximum allowed packet count (${DEFAULT_MAX_PROBE_PACKETS})`,
-          );
-        }
-        postDiscard.push({ pts, duration });
-      }
-      if (flags[0] !== 'K') return;
-      keyframePts.push(pts);
-      keyframeAccDuration.push(totalDuration);
-      keyframeOwnDuration.push(duration);
-    };
-
-    let remainder = '';
-    const result = await runCancellableChildProcess(
+    const scanned = await runBoundedProbePackets(
       process.env.FFPROBE_PATH || 'ffprobe',
       [
         '-v',
@@ -298,43 +267,22 @@ export async function createImmichRuntimeExecutor(
         'csv=p=0',
         inputPath,
       ],
-      {
-        signal,
-        onStdoutChunk: (chunk) => {
-          const lines = chunk.split('\n');
-          lines[0] = remainder + lines[0];
-          remainder = lines.pop() ?? '';
-          if (remainder.length > DEFAULT_MAX_PACKET_LINE_BYTES) {
-            throw new PayloadTooLargeError(
-              DEFAULT_MAX_PACKET_LINE_BYTES,
-              `ffprobe packet line exceeds maximum allowed length (${DEFAULT_MAX_PACKET_LINE_BYTES} bytes)`,
-            );
-          }
-          for (const line of lines) {
-            parseLine(line);
-          }
-        },
-      },
+      { signal },
     );
-
-    if (result.aborted) {
-      throw Object.assign(new Error('ffprobe packet scan aborted'), { name: 'AbortError' });
-    }
-    if (result.code !== 0) {
-      throw new Error(`ffprobe exited with code ${result.code}: ${result.stderr.trim()}`);
-    }
-    parseLine(remainder);
-    if (postDiscard.length === 0) {
+    if (!scanned) {
       return null;
     }
 
     return {
-      totalDuration,
-      packetCount: postDiscard.length,
-      outputFrames: mediaRepo.cfrOutputFrames(postDiscard, postDiscard.length / totalDuration),
-      keyframePts,
-      keyframeAccDuration,
-      keyframeOwnDuration,
+      totalDuration: scanned.totalDuration,
+      packetCount: scanned.postDiscard.length,
+      outputFrames: mediaRepo.cfrOutputFrames(
+        scanned.postDiscard,
+        scanned.postDiscard.length / scanned.totalDuration,
+      ),
+      keyframePts: scanned.keyframePts,
+      keyframeAccDuration: scanned.keyframeAccDuration,
+      keyframeOwnDuration: scanned.keyframeOwnDuration,
     };
   };
 

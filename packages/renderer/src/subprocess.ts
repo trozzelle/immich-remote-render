@@ -121,10 +121,6 @@ export async function runCancellableChildProcess(
       return;
     }
     try {
-      if (onStdoutChunk) {
-        onStdoutChunk(chunk);
-        return;
-      }
       const chunkBytes = Buffer.byteLength(chunk, 'utf8');
       stdoutBytes += chunkBytes;
       if (stdoutBytes > maxStdoutBytes) {
@@ -134,6 +130,10 @@ export async function runCancellableChildProcess(
         );
         triggerKill();
         child.stdout.destroy();
+        return;
+      }
+      if (onStdoutChunk) {
+        onStdoutChunk(chunk);
         return;
       }
       stdoutChunks.push(chunk);
@@ -581,4 +581,100 @@ export async function collectBoundedFfmpegOutput(
   } finally {
     signal?.removeEventListener('abort', onParentAbort);
   }
+}
+
+export interface BoundedProbePacketsResult {
+  totalDuration: number;
+  postDiscard: { pts: number; duration: number }[];
+  keyframePts: number[];
+  keyframeAccDuration: number[];
+  keyframeOwnDuration: number[];
+}
+
+export async function runBoundedProbePackets(
+  command: string,
+  args: string[],
+  options: {
+    signal?: AbortSignal;
+    killGraceMs?: number;
+    maxPackets?: number;
+    maxLineBytes?: number;
+    maxStdoutBytes?: number;
+  } = {},
+): Promise<BoundedProbePacketsResult | null> {
+  const maxPackets = options.maxPackets ?? DEFAULT_MAX_PROBE_PACKETS;
+  const maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_PACKET_LINE_BYTES;
+  const maxStdoutBytes = options.maxStdoutBytes ?? Math.max(DEFAULT_MAX_STDOUT_BYTES, maxPackets * 64);
+
+  let totalDuration = 0;
+  let totalParsedPackets = 0;
+  const keyframePts: number[] = [];
+  const keyframeAccDuration: number[] = [];
+  const keyframeOwnDuration: number[] = [];
+  const postDiscard: { pts: number; duration: number }[] = [];
+
+  const parseLine = (line: string) => {
+    if (!line) return;
+    const [ptsStr, durationStr, flags] = line.split(',', 3);
+    const pts = Number.parseInt(ptsStr ?? '');
+    const duration = Number.parseInt(durationStr ?? '');
+    if (Number.isNaN(pts) || Number.isNaN(duration) || !flags) return;
+
+    if (totalParsedPackets >= maxPackets) {
+      throw new PayloadTooLargeError(
+        maxPackets,
+        `Video packet scan exceeds maximum allowed packet count (${maxPackets})`,
+      );
+    }
+    totalParsedPackets += 1;
+    totalDuration += duration;
+
+    if (flags[1] !== 'D') {
+      postDiscard.push({ pts, duration });
+    }
+    if (flags[0] !== 'K') return;
+    keyframePts.push(pts);
+    keyframeAccDuration.push(totalDuration);
+    keyframeOwnDuration.push(duration);
+  };
+
+  let remainder = '';
+  const result = await runCancellableChildProcess(command, args, {
+    signal: options.signal,
+    killGraceMs: options.killGraceMs,
+    maxStdoutBytes,
+    onStdoutChunk: (chunk) => {
+      const lines = chunk.split('\n');
+      lines[0] = remainder + lines[0];
+      remainder = lines.pop() ?? '';
+      if (remainder.length > maxLineBytes) {
+        throw new PayloadTooLargeError(
+          maxLineBytes,
+          `ffprobe packet line exceeds maximum allowed length (${maxLineBytes} bytes)`,
+        );
+      }
+      for (const line of lines) {
+        parseLine(line);
+      }
+    },
+  });
+
+  if (result.aborted) {
+    throw Object.assign(new Error('ffprobe packet scan aborted'), { name: 'AbortError' });
+  }
+  if (result.code !== 0) {
+    throw new Error(`ffprobe exited with code ${result.code}: ${result.stderr.trim()}`);
+  }
+  parseLine(remainder);
+  if (postDiscard.length === 0) {
+    return null;
+  }
+
+  return {
+    totalDuration,
+    postDiscard,
+    keyframePts,
+    keyframeAccDuration,
+    keyframeOwnDuration,
+  };
 }

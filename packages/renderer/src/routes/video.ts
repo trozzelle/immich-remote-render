@@ -123,7 +123,7 @@ export async function handleVideoFrame(req: IncomingMessage, res: ServerResponse
         cleanupInput = undefined;
         await doneInput?.().catch(() => {});
 
-        sendBinaryBuffer(res, ctx, frameBuffer);
+        await sendBinaryBuffer(res, ctx, frameBuffer, signal);
       } finally {
         await cleanupInput?.().catch(() => {});
       }
@@ -149,7 +149,7 @@ export async function handleVideoProbe(req: IncomingMessage, res: ServerResponse
         cleanupInput = undefined;
         await doneInput?.().catch(() => {});
 
-        sendJson(res, 200, info);
+        await sendJson(res, 200, info, signal);
       } finally {
         await cleanupInput?.().catch(() => {});
       }
@@ -181,7 +181,7 @@ export async function handleVideoProbePackets(
         cleanupInput = undefined;
         await doneInput?.().catch(() => {});
 
-        sendJson(res, 200, packets);
+        await sendJson(res, 200, packets, signal);
       } finally {
         await cleanupInput?.().catch(() => {});
       }

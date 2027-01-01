@@ -7,10 +7,16 @@ export const DEFAULT_KILL_GRACE_MS = 3_000;
 // Uncompressed 4K RGB48 PNG (~48 MiB) and 8K RGB48 PNG (~190 MiB) must succeed while
 // still capping runaway multi-frame streams well below container OOM thresholds.
 export const DEFAULT_MAX_VIDEO_FRAME_BYTES = 256 * 1024 * 1024;
+export const DEFAULT_MAX_STDOUT_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_MAX_STDERR_BYTES = 1 * 1024 * 1024;
+export const DEFAULT_MAX_PROBE_PACKETS = 2_000_000;
+export const DEFAULT_MAX_PACKET_LINE_BYTES = 64 * 1024;
 
 export interface CancellableChildProcessOptions {
   signal?: AbortSignal;
   killGraceMs?: number;
+  maxStdoutBytes?: number;
+  maxStderrBytes?: number;
   onStdoutChunk?: (chunk: string) => void;
   onStderrChunk?: (chunk: string) => void;
 }
@@ -76,7 +82,14 @@ export async function runCancellableChildProcess(
   args: string[],
   options: CancellableChildProcessOptions = {},
 ): Promise<CancellableChildProcessResult> {
-  const { signal, killGraceMs = DEFAULT_KILL_GRACE_MS, onStdoutChunk, onStderrChunk } = options;
+  const {
+    signal,
+    killGraceMs = DEFAULT_KILL_GRACE_MS,
+    maxStdoutBytes = DEFAULT_MAX_STDOUT_BYTES,
+    maxStderrBytes = DEFAULT_MAX_STDERR_BYTES,
+    onStdoutChunk,
+    onStderrChunk,
+  } = options;
   if (signal?.aborted) {
     throw createAbortError(signal, `${command} aborted before launch`);
   }
@@ -86,39 +99,88 @@ export async function runCancellableChildProcess(
     windowsHide: true,
   });
 
-  let stdout = '';
-  let stderr = '';
+  const stdoutChunks: string[] = [];
+  const stderrChunks: string[] = [];
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
   let aborted = false;
+  let handlerError: unknown;
   let clearKillTimer: (() => void) | undefined;
 
+  const triggerKill = () => {
+    if (!clearKillTimer) {
+      clearKillTimer = scheduleBoundedKill((sig) => safeKill(child, sig), killGraceMs);
+    }
+  };
+
+  child.stdout.on('error', () => {});
+  child.stderr.on('error', () => {});
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk: string) => {
-    if (onStdoutChunk) {
-      onStdoutChunk(chunk);
-    } else {
-      stdout += chunk;
+    if (handlerError !== undefined) {
+      return;
+    }
+    try {
+      if (onStdoutChunk) {
+        onStdoutChunk(chunk);
+        return;
+      }
+      const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+      stdoutBytes += chunkBytes;
+      if (stdoutBytes > maxStdoutBytes) {
+        handlerError = new PayloadTooLargeError(
+          maxStdoutBytes,
+          `${command} stdout exceeds maximum allowed size of ${maxStdoutBytes} bytes`,
+        );
+        triggerKill();
+        child.stdout.destroy();
+        return;
+      }
+      stdoutChunks.push(chunk);
+    } catch (err) {
+      handlerError = err;
+      triggerKill();
+      child.stdout.destroy();
     }
   });
 
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', (chunk: string) => {
     if (onStderrChunk) {
-      onStderrChunk(chunk);
+      try {
+        onStderrChunk(chunk);
+      } catch (err) {
+        if (handlerError === undefined) {
+          handlerError = err;
+          triggerKill();
+        }
+      }
+      return;
+    }
+    if (stderrBytes >= maxStderrBytes) {
+      return;
+    }
+    const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+    if (stderrBytes + chunkBytes <= maxStderrBytes) {
+      stderrChunks.push(chunk);
+      stderrBytes += chunkBytes;
     } else {
-      stderr += chunk;
+      const remaining = Math.max(0, maxStderrBytes - stderrBytes);
+      if (remaining > 0) {
+        stderrChunks.push(Buffer.from(chunk, 'utf8').subarray(0, remaining).toString('utf8'));
+      }
+      stderrBytes = maxStderrBytes;
     }
   });
 
   const onAbort = () => {
     aborted = true;
-    if (!clearKillTimer) {
-      clearKillTimer = scheduleBoundedKill((sig) => safeKill(child, sig), killGraceMs);
-    }
+    triggerKill();
   };
   signal?.addEventListener('abort', onAbort, { once: true });
 
   try {
-    return await new Promise<CancellableChildProcessResult>((resolve, reject) => {
+    const result = await new Promise<CancellableChildProcessResult>((resolve, reject) => {
       let settled = false;
       child.once('error', (err) => {
         if (settled) return;
@@ -131,12 +193,16 @@ export async function runCancellableChildProcess(
         resolve({
           code,
           signalCode,
-          stdout,
-          stderr,
+          stdout: stdoutChunks.join(''),
+          stderr: stderrChunks.join(''),
           aborted: aborted || Boolean(signal?.aborted),
         });
       });
     });
+    if (handlerError !== undefined) {
+      throw handlerError;
+    }
+    return result;
   } finally {
     clearKillTimer?.();
     signal?.removeEventListener('abort', onAbort);

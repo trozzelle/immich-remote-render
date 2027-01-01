@@ -18,6 +18,8 @@ import type { BitmapHandle, MediaExecutor } from './executor.js';
 import { createImmichLoggerAdapter, type StructuredLogger } from './logger.js';
 import {
   collectBoundedFfmpegOutput,
+  DEFAULT_MAX_PACKET_LINE_BYTES,
+  DEFAULT_MAX_PROBE_PACKETS,
   type FfmpegCommandLike,
   type FluentFfmpegLike,
   installCancellableFluentFfprobe,
@@ -25,6 +27,7 @@ import {
   runCancellableChildProcess,
   runManagedFfmpegPass,
 } from './subprocess.js';
+import { PayloadTooLargeError } from './temp-files.js';
 
 interface FfmpegChainableCommand extends FfmpegCommandLike {
   addOptions(...options: string[]): this;
@@ -267,6 +270,12 @@ export async function createImmichRuntimeExecutor(
       if (Number.isNaN(pts) || Number.isNaN(duration) || !flags) return;
       totalDuration += duration;
       if (flags[1] !== 'D') {
+        if (postDiscard.length >= DEFAULT_MAX_PROBE_PACKETS) {
+          throw new PayloadTooLargeError(
+            DEFAULT_MAX_PROBE_PACKETS,
+            `Video packet scan exceeds maximum allowed packet count (${DEFAULT_MAX_PROBE_PACKETS})`,
+          );
+        }
         postDiscard.push({ pts, duration });
       }
       if (flags[0] !== 'K') return;
@@ -295,6 +304,12 @@ export async function createImmichRuntimeExecutor(
           const lines = chunk.split('\n');
           lines[0] = remainder + lines[0];
           remainder = lines.pop() ?? '';
+          if (remainder.length > DEFAULT_MAX_PACKET_LINE_BYTES) {
+            throw new PayloadTooLargeError(
+              DEFAULT_MAX_PACKET_LINE_BYTES,
+              `ffprobe packet line exceeds maximum allowed length (${DEFAULT_MAX_PACKET_LINE_BYTES} bytes)`,
+            );
+          }
           for (const line of lines) {
             parseLine(line);
           }

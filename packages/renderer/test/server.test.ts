@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -744,6 +745,77 @@ describe('renderer HTTP server', () => {
       await defaultFrameRes.arrayBuffer();
       expect(capturedFrameOpts?.outputOptions).toEqual([...audioOnlyOpts, '-frames:v 1']);
     }
+
+    // 6e. Slow/stalled client on large buffered frame response holds semaphore until timeout destroys response
+    const hugeFrame = Buffer.alloc(16 * 1024 * 1024, 0x5a);
+    (executor.getVideoFrame as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => hugeFrame);
+
+    const stalledResult = await new Promise<{ busyStatus: number; receivedBytes: number; slotActiveAfterTimeout: number }>(
+      (resolve, reject) => {
+        const target = new URL('/v1/video/frame', base);
+        const body = JSON.stringify({
+          remotePath: path.join(readRoot, 'video.mp4'),
+          options: { inputOptions: [], outputOptions: ['-f image2pipe'] },
+        });
+        const req = http.request(
+          target,
+          {
+            method: 'POST',
+            headers: {
+              ...authHeaders,
+              'Content-Type': 'application/json',
+              'Content-Length': String(Buffer.byteLength(body)),
+            },
+          },
+          (res) => {
+            // Pause reading so the 16 MiB write backpressures on the server
+            res.pause();
+            let receivedBytes = 0;
+            res.on('data', (chunk: Buffer) => {
+              receivedBytes += chunk.length;
+            });
+            res.on('error', () => {});
+            void (async () => {
+              try {
+                const busyRes = await fetch(`${base}/v1/video/frame`, {
+                  method: 'POST',
+                  headers: { ...authHeaders, 'Content-Type': 'application/json' },
+                  body,
+                });
+                const busyStatus = busyRes.status;
+                await busyRes.text();
+
+                // Wait past the 80ms request timeout for the server to abort & destroy the stalled response
+                await new Promise((r) => setTimeout(r, 140));
+                const healthAfter = (await (await fetch(`${base}/health`)).json()) as {
+                  slots: { video: { active: number } };
+                };
+
+                // Resume draining the truncated/closed socket so the client finishes cleanly
+                await new Promise<void>((done) => {
+                  res.once('close', () => done());
+                  res.once('end', () => done());
+                  res.resume();
+                });
+
+                resolve({
+                  busyStatus,
+                  receivedBytes,
+                  slotActiveAfterTimeout: healthAfter.slots.video.active,
+                });
+              } catch (err) {
+                reject(err);
+              }
+            })();
+          },
+        );
+        req.on('error', () => {});
+        req.end(body);
+      },
+    );
+    expect(stalledResult.busyStatus).toBe(503);
+    expect(stalledResult.slotActiveAfterTimeout).toBe(0);
+    expect(stalledResult.receivedBytes).toBeLessThan(hugeFrame.length);
 
     // 7. sendRouteError redacts secrets in remotePath
     const redactedErrRes = await fetch(`${base}/v1/video/probe`, {

@@ -87,27 +87,84 @@ export function decodeRemoteOutputPathHeader(raw: string | undefined): string | 
   return decoded;
 }
 
-export function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
-  const payload = JSON.stringify(body);
-  const buf = Buffer.from(payload, 'utf8');
-  if (!res.headersSent) {
-    res.writeHead(statusCode, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Content-Length': String(buf.length),
-    });
+async function writeBufferedResponse(
+  res: ServerResponse,
+  statusCode: number,
+  contentType: string,
+  buf: Buffer,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Operation timed out');
   }
-  res.end(buf);
+  if (res.destroyed || res.writableEnded) {
+    return;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      res.off('finish', onDone);
+      res.off('close', onDone);
+      res.off('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onDone = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      res.socket?.destroy();
+      res.destroy();
+      reject(signal?.reason ?? new HttpRouteError(504, 'TIMEOUT', 'Response timed out'));
+    };
+
+    res.once('finish', onDone);
+    res.once('close', onDone);
+    res.once('error', onError);
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    if (!res.headersSent) {
+      res.writeHead(statusCode, {
+        'Content-Type': contentType,
+        'Content-Length': String(buf.length),
+      });
+    }
+    res.end(buf);
+  });
 }
 
-export function sendBinaryBuffer(res: ServerResponse, ctx: RouteContext, buf: Buffer, statusCode = 200): void {
+export function sendJson(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<void> {
+  const payload = JSON.stringify(body);
+  const buf = Buffer.from(payload, 'utf8');
+  return writeBufferedResponse(res, statusCode, 'application/json; charset=utf-8', buf, signal);
+}
+
+export function sendBinaryBuffer(
+  res: ServerResponse,
+  ctx: RouteContext,
+  buf: Buffer,
+  signal?: AbortSignal,
+  statusCode = 200,
+): Promise<void> {
   ctx.metrics.bytesOut += buf.length;
-  if (!res.headersSent) {
-    res.writeHead(statusCode, {
-      'Content-Type': 'application/octet-stream',
-      'Content-Length': String(buf.length),
-    });
-  }
-  res.end(buf);
+  return writeBufferedResponse(res, statusCode, 'application/octet-stream', buf, signal);
 }
 
 export async function sendFileOrDirectWrite(
@@ -139,12 +196,17 @@ export async function sendFileOrDirectWrite(
       },
     });
     const durationMs = Math.max(0, Date.now() - startedAtMs);
-    sendJson(res, 200, {
-      writtenDirect: true,
-      bytes,
-      durationMs,
-      ...(resultOk !== undefined ? { ok: resultOk } : {}),
-    });
+    await sendJson(
+      res,
+      200,
+      {
+        writtenDirect: true,
+        bytes,
+        durationMs,
+        ...(resultOk !== undefined ? { ok: resultOk } : {}),
+      },
+      signal,
+    );
     return;
   }
 

@@ -47,19 +47,30 @@ export async function handleImageSessionCreate(
         cleanupInput = undefined;
         await doneInput?.().catch(() => {});
 
+        let createdSessionId: string | undefined;
         try {
           const session = ctx.sessions.create(bitmap);
-          sendJson(res, 201, {
-            ...session,
-            ...(typeof bitmap.width === 'number' ? { width: bitmap.width } : {}),
-            ...(typeof bitmap.height === 'number' ? { height: bitmap.height } : {}),
-            ...(typeof bitmap.isTransparent === 'boolean' ? { isTransparent: bitmap.isTransparent } : {}),
-          });
+          createdSessionId = session.sessionId;
+          await sendJson(
+            res,
+            201,
+            {
+              ...session,
+              ...(typeof bitmap.width === 'number' ? { width: bitmap.width } : {}),
+              ...(typeof bitmap.height === 'number' ? { height: bitmap.height } : {}),
+              ...(typeof bitmap.isTransparent === 'boolean' ? { isTransparent: bitmap.isTransparent } : {}),
+            },
+            signal,
+          );
         } catch (error) {
-          try {
-            bitmap.close();
-          } catch {
-            // Ignore disposal error on session registration failure.
+          if (createdSessionId) {
+            ctx.sessions.delete(createdSessionId);
+          } else {
+            try {
+              bitmap.close();
+            } catch {
+              // Ignore disposal error on session registration failure.
+            }
           }
           throw error;
         }
@@ -133,7 +144,7 @@ export async function handleImageSessionThumbhash(
 
         const hashBuffer = await runMediaOp(signal, () => ctx.executor.generateThumbhash(bitmap, options, signal));
 
-        sendBinaryBuffer(res, ctx, hashBuffer);
+        await sendBinaryBuffer(res, ctx, hashBuffer, signal);
       } finally {
         lease?.release();
       }
@@ -165,7 +176,7 @@ export async function handleImageMetadata(req: IncomingMessage, res: ServerRespo
         cleanupInput = undefined;
         await doneInput?.().catch(() => {});
 
-        sendJson(res, 200, dims);
+        await sendJson(res, 200, dims, signal);
       } finally {
         await cleanupInput?.().catch(() => {});
       }

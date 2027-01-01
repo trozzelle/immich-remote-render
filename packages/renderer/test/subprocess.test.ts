@@ -321,4 +321,54 @@ describe('renderer subprocess cancellation', () => {
     expect(floodPid).toBeGreaterThan(0);
     expect(isPidAlive(floodPid)).toBe(false);
   });
+
+  it('bounds subprocess stdout/stderr and terminates child cleanly on stdout or callback overflow', async () => {
+    // 1. Runaway stdout on a SIGTERM-ignoring child is killed and rejects with PayloadTooLargeError
+    let stdoutFloodPid = 0;
+    const stdoutErr = await runCancellableChildProcess(
+      process.execPath,
+      [
+        '-e',
+        'process.on("SIGTERM", () => {}); process.stderr.write(String(process.pid) + "\\n"); const s = "x".repeat(4096); setInterval(() => process.stdout.write(s), 5);',
+      ],
+      {
+        maxStdoutBytes: 2048,
+        maxStderrBytes: 128,
+        killGraceMs: 40,
+        onStderrChunk: (chunk) => {
+          const p = Number.parseInt(chunk.trim(), 10);
+          if (Number.isFinite(p) && p > 0) stdoutFloodPid = p;
+        },
+      },
+    ).catch((e: unknown) => e);
+
+    expect(stdoutErr).toBeInstanceOf(PayloadTooLargeError);
+    expect((stdoutErr as PayloadTooLargeError).statusCode).toBe(413);
+    expect(stdoutFloodPid).toBeGreaterThan(0);
+    expect(isPidAlive(stdoutFloodPid)).toBe(false);
+
+    // 2. Noisy stderr is capped at maxStderrBytes without crashing
+    const noisyRes = await runCancellableChildProcess(
+      process.execPath,
+      ['-e', 'process.stderr.write("e".repeat(4096)); process.stdout.write("ok");'],
+      { maxStderrBytes: 64 },
+    );
+    expect(noisyRes.code).toBe(0);
+    expect(noisyRes.stdout).toBe('ok');
+    expect(Buffer.byteLength(noisyRes.stderr, 'utf8')).toBeLessThanOrEqual(64);
+
+    // 3. Error thrown inside onStdoutChunk (e.g. packet-count cap) kills child cleanly and rejects promise
+    const callbackErr = await runCancellableChildProcess(
+      process.execPath,
+      ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => process.stdout.write("1,1,K\\n"), 5);'],
+      {
+        killGraceMs: 40,
+        onStdoutChunk: () => {
+          throw new PayloadTooLargeError(10, 'packet limit exceeded');
+        },
+      },
+    ).catch((e: unknown) => e);
+    expect(callbackErr).toBeInstanceOf(PayloadTooLargeError);
+    expect((callbackErr as PayloadTooLargeError).message).toContain('packet limit exceeded');
+  });
 });

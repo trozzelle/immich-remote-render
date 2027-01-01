@@ -34,7 +34,7 @@ export async function handleMetadataReadTags(
         cleanupInput = undefined;
         await doneInput?.().catch(() => {});
 
-        sendJson(res, 200, encodeWireValue(tags));
+        await sendJson(res, 200, encodeWireValue(tags), signal);
       } finally {
         await cleanupInput?.().catch(() => {});
       }
@@ -66,7 +66,7 @@ export async function handleMetadataExtractBinaryTag(
         cleanupInput = undefined;
         await doneInput?.().catch(() => {});
 
-        sendBinaryBuffer(res, ctx, binary);
+        await sendBinaryBuffer(res, ctx, binary, signal);
       } finally {
         await cleanupInput?.().catch(() => {});
       }

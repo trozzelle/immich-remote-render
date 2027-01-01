@@ -47,7 +47,7 @@ export async function handleExifEmbeddedImages(
         cleanupInput = undefined;
         await doneInput?.().catch(() => {});
 
-        sendJson(res, 200, encodeWireValue(images));
+        await sendJson(res, 200, encodeWireValue(images), signal);
       } finally {
         await cleanupInput?.().catch(() => {});
       }

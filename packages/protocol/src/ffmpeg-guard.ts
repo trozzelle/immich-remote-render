@@ -58,7 +58,6 @@ const ALLOWED_INPUT_FLAGS = new Set([
   '-vcodec',
   '-c:a',
   '-acodec',
-  '-f',
   '-fpsprobesize',
   '-extra_hw_frames',
   '-hwaccel_flags',

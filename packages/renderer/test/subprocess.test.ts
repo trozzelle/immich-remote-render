@@ -15,6 +15,8 @@ import {
   runCancellableChildProcess,
   runCancellableFfmpegCommand,
   runManagedFfmpegPass,
+  SAFE_FFMPEG_FORMAT_WHITELIST,
+  SAFE_FFMPEG_PROTOCOL_WHITELIST,
 } from '../src/subprocess.js';
 import { PayloadTooLargeError } from '../src/temp-files.js';
 
@@ -390,6 +392,61 @@ describe('renderer subprocess cancellation', () => {
       const kdPid = Number.parseInt((await fs.readFile(pidFile, 'utf8')).trim(), 10);
       expect(kdPid).toBeGreaterThan(0);
       expect(isPidAlive(kdPid)).toBe(false);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('passes server-controlled protocol and format whitelists excluding playlist demuxers to ffprobe', async () => {
+    const allowedFormats = new Set(SAFE_FFMPEG_FORMAT_WHITELIST.split(','));
+    expect(SAFE_FFMPEG_PROTOCOL_WHITELIST).toBe('file');
+    expect(allowedFormats.has('mp4')).toBe(true);
+    expect(allowedFormats.has('matroska')).toBe(true);
+    expect(allowedFormats.has('mpegts')).toBe(true);
+    for (const forbidden of ['hls', 'dash', 'concat', 'concatf', 'sdp', 'rtsp', 'lavfi', 'image2']) {
+      expect(allowedFormats.has(forbidden)).toBe(false);
+    }
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'irr-wl-probe-'));
+    const argsFile = path.join(tmpDir, 'args.json');
+    const fakeFfprobePath = path.join(tmpDir, 'capture-ffprobe.sh');
+    await fs.writeFile(
+      fakeFfprobePath,
+      [
+        '#!/bin/sh',
+        `exec "${process.execPath}" -e 'require("node:fs").writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(1))); process.stdout.write("[FORMAT]\\nformat_name=mp4\\n[/FORMAT]\\n");' -- "$@"`,
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const store = new AsyncLocalStorage<ProbeRunContext>();
+    class FakeProbeCmd {
+      _currentInput = { source: '/tmp/sample.mp4', isStream: false };
+      ffprobe(_cb: (err: Error | null, data?: unknown) => void): void {
+        throw new Error('unpatched');
+      }
+    }
+
+    try {
+      expect(installCancellableFluentFfprobe(FakeProbeCmd as unknown as { prototype: Record<string, unknown> }, store)).toBe(true);
+      const pendingProbes = new Set<Promise<void>>();
+      const data = await store.run(
+        { signal: new AbortController().signal, pendingProbes, ffprobeCommand: fakeFfprobePath },
+        () =>
+          new Promise<unknown>((resolve, reject) => {
+            new FakeProbeCmd().ffprobe((err, res) => (err ? reject(err) : resolve(res)));
+          }),
+      );
+      await Promise.allSettled(pendingProbes);
+      expect(data).toMatchObject({ format: { format_name: 'mp4' } });
+
+      const capturedArgs = JSON.parse(await fs.readFile(argsFile, 'utf8')) as string[];
+      expect(capturedArgs.slice(0, 4)).toEqual([
+        '-protocol_whitelist',
+        'file',
+        '-format_whitelist',
+        SAFE_FFMPEG_FORMAT_WHITELIST,
+      ]);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

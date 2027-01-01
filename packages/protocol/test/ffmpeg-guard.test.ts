@@ -113,6 +113,13 @@ describe('validateFfmpegOptions', () => {
     expect(() => validateFfmpegOptions([], ['-protocol_whitelist', 'file,http,tcp'])).toThrow(/Forbidden/i);
     expect(() => validateFfmpegOptions([], ['-passlogfile', 'evil.log'])).toThrow(/Forbidden/i);
     expect(() => validateFfmpegOptions([], ['/tmp/extra-output.mp4'])).toThrow(/positional/i);
+    expect(() => validateFfmpegOptions(['-f hls'], [])).toThrow();
+    expect(() => validateFfmpegOptions(['-f', 'concat'], [])).toThrow();
+    expect(() => validateFfmpegOptions(['-f', 'lavfi'], [])).toThrow();
+    expect(() => validateFfmpegOptions(['-protocol_whitelist', 'file,http'], [])).toThrow();
+    expect(() => validateFfmpegOptions(['-format_whitelist', 'hls,mp4'], [])).toThrow();
+    expect(() => validateFfmpegOptions(['-allowed_extensions', 'ALL'], [])).toThrow();
+    expect(() => validateFfmpegOptions(['-safe', '0'], [])).toThrow();
     expect(() => validateFfmpegOptions(['-hwaccel_device', '/etc/shadow'], [])).toThrow(/Disallowed device/i);
     expect(() => validateFfmpegOptions([], ['-metadata', 'title=http://169.254.169.254/latest'])).toThrow(/URI\/protocol/i);
   });

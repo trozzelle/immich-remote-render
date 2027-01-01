@@ -12,6 +12,68 @@ export const DEFAULT_MAX_STDERR_BYTES = 1 * 1024 * 1024;
 export const DEFAULT_MAX_PROBE_PACKETS = 2_000_000;
 export const DEFAULT_MAX_PACKET_LINE_BYTES = 64 * 1024;
 
+/**
+ * Server-enforced input containment for FFmpeg and ffprobe.
+ * Restricts inputs to local files and self-contained media demuxers, blocking
+ * externally-referencing playlist/concat/network formats (e.g. hls, dash, concat, sdp, lavfi).
+ */
+export const SAFE_FFMPEG_PROTOCOL_WHITELIST = 'file';
+export const SAFE_FFMPEG_FORMAT_WHITELIST = [
+  'mov',
+  'mp4',
+  'm4a',
+  '3gp',
+  '3g2',
+  'mj2',
+  'matroska',
+  'webm',
+  'avi',
+  'mpegts',
+  'mpeg',
+  'mpegvideo',
+  'asf',
+  'flv',
+  'ogg',
+  'dv',
+  'gif',
+  'mjpeg',
+  'jpeg_pipe',
+  'png_pipe',
+  'webp_pipe',
+  'bmp_pipe',
+  'tiff_pipe',
+  'hevc',
+  'h264',
+  'av1',
+  'ivf',
+  'nut',
+  'wtv',
+  'rm',
+  'mp3',
+  'wav',
+  'flac',
+  'aac',
+  'caf',
+  'aiff',
+  'amr',
+  'ac3',
+  'eac3',
+  'dts',
+  'yuv4mpegpipe',
+].join(',');
+
+export const SAFE_FFMPEG_INPUT_CONTAINMENT_ARGS: readonly string[] = [
+  '-protocol_whitelist',
+  SAFE_FFMPEG_PROTOCOL_WHITELIST,
+  '-format_whitelist',
+  SAFE_FFMPEG_FORMAT_WHITELIST,
+];
+
+export const SAFE_FFMPEG_INPUT_CONTAINMENT_OPTIONS: readonly string[] = [
+  `-protocol_whitelist ${SAFE_FFMPEG_PROTOCOL_WHITELIST}`,
+  `-format_whitelist ${SAFE_FFMPEG_FORMAT_WHITELIST}`,
+];
+
 export interface CancellableChildProcessOptions {
   signal?: AbortSignal;
   killGraceMs?: number;
@@ -456,7 +518,7 @@ export function installCancellableFluentFfprobe(
     const ffprobeCmd = probeCtx.ffprobeCommand ?? (process.env.FFPROBE_PATH || 'ffprobe');
     const probePromise = runCancellableChildProcess(
       ffprobeCmd,
-      ['-show_streams', '-show_format', ...extraOpts, input.source],
+      [...SAFE_FFMPEG_INPUT_CONTAINMENT_ARGS, '-show_streams', '-show_format', ...extraOpts, input.source],
       {
         signal: probeCtx.signal,
         killGraceMs: probeCtx.killGraceMs,

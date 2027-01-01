@@ -24,6 +24,8 @@ import {
   type ProbeRunContext,
   runBoundedProbePackets,
   runManagedFfmpegPass,
+  SAFE_FFMPEG_INPUT_CONTAINMENT_ARGS,
+  SAFE_FFMPEG_INPUT_CONTAINMENT_OPTIONS,
 } from './subprocess.js';
 
 interface FfmpegChainableCommand extends FfmpegCommandLike {
@@ -187,6 +189,11 @@ export async function createImmichRuntimeExecutor(
   const runFfmpegPass = (createCmd: () => FfmpegChainableCommand, signal?: AbortSignal): Promise<void> =>
     runManagedFfmpegPass(probeContextStore, createCmd, signal);
 
+  const withInputContainment = (inputOptions?: string[]): string[] => [
+    ...SAFE_FFMPEG_INPUT_CONTAINMENT_OPTIONS,
+    ...(inputOptions ?? []),
+  ];
+
   const transcodeWithSignal = async (
     inputPath: string,
     output: string | Writable,
@@ -194,17 +201,17 @@ export async function createImmichRuntimeExecutor(
     signal?: AbortSignal,
   ): Promise<void> => {
     assertNotAborted(signal);
-    if (typeof mediaRepo.configureFfmpegCall !== 'function') {
-      return mediaRepo.transcode(inputPath, output, options);
-    }
-
     const normalized: TranscodeOptions = {
       ...options,
-      inputOptions: options.inputOptions ?? [],
+      inputOptions: withInputContainment(options.inputOptions),
       outputOptions: options.outputOptions ?? [],
       twoPass: options.twoPass ?? false,
       progress: options.progress ?? { frameCount: 0, percentInterval: 10 },
     };
+
+    if (typeof mediaRepo.configureFfmpegCall !== 'function') {
+      return mediaRepo.transcode(inputPath, output, normalized);
+    }
 
     if (!normalized.twoPass) {
       await runFfmpegPass(() => mediaRepo.configureFfmpegCall!(inputPath, output, normalized), signal);
@@ -257,6 +264,7 @@ export async function createImmichRuntimeExecutor(
     const scanned = await runBoundedProbePackets(
       process.env.FFPROBE_PATH || 'ffprobe',
       [
+        ...SAFE_FFMPEG_INPUT_CONTAINMENT_ARGS,
         '-v',
         'error',
         '-select_streams',
@@ -296,12 +304,9 @@ export async function createImmichRuntimeExecutor(
     },
     async getVideoFrame(inputPath, options, signal) {
       assertNotAborted(signal);
-      if (typeof mediaRepo.configureFfmpegCall !== 'function') {
-        return mediaRepo.getVideoFrame(inputPath, options);
-      }
       const normalized: TranscodeOptions = {
         ...(options as Partial<TranscodeOptions>),
-        inputOptions: (options.inputOptions as string[] | undefined) ?? [],
+        inputOptions: withInputContainment(options.inputOptions as string[] | undefined),
         outputOptions: (options.outputOptions as string[] | undefined) ?? [],
         twoPass: false,
         progress: (options.progress as TranscodeOptions['progress'] | undefined) ?? {
@@ -309,6 +314,9 @@ export async function createImmichRuntimeExecutor(
           percentInterval: 10,
         },
       };
+      if (typeof mediaRepo.configureFfmpegCall !== 'function') {
+        return mediaRepo.getVideoFrame(inputPath, normalized as unknown as Record<string, unknown>);
+      }
       return collectBoundedFfmpegOutput(
         probeContextStore,
         (output) => mediaRepo.configureFfmpegCall!(inputPath, output, normalized),
@@ -317,12 +325,12 @@ export async function createImmichRuntimeExecutor(
     },
     async probe(inputPath, options, signal) {
       assertNotAborted(signal);
-      if (!signal) {
-        return mediaRepo.probe(inputPath, options);
-      }
+      const effectiveSignal = signal ?? new AbortController().signal;
       const pendingProbes = new Set<Promise<void>>();
       try {
-        return await probeContextStore.run({ signal, pendingProbes }, () => mediaRepo.probe(inputPath, options));
+        return await probeContextStore.run({ signal: effectiveSignal, pendingProbes }, () =>
+          mediaRepo.probe(inputPath, options),
+        );
       } finally {
         if (pendingProbes.size > 0) {
           await Promise.allSettled(pendingProbes);

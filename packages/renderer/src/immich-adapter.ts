@@ -168,14 +168,20 @@ export async function createImmichRuntimeExecutor(
 
   // Scope per-request AbortSignal + auxiliary probe tracking into fluent-ffmpeg's
   // prototype.ffprobe (backing BOTH static ffmpeg.ffprobe() AND debug-mode
-  // instance cmd.ffprobe() progress probes).
+  // instance cmd.ffprobe() progress probes). Fail closed if containment cannot be installed.
   const probeContextStore = new AsyncLocalStorage<ProbeRunContext>();
+  let ffprobeContainmentInstalled = false;
   try {
     const req = createRequire(path.join(immichServerDistDir, 'package.json'));
     const ffmpegMod = req('fluent-ffmpeg') as FluentFfmpegLike;
-    installCancellableFluentFfprobe(ffmpegMod, probeContextStore);
-  } catch {
-    // Fallback to stock mediaRepo.probe when fluent-ffmpeg cannot be resolved.
+    ffprobeContainmentInstalled = installCancellableFluentFfprobe(ffmpegMod, probeContextStore);
+  } catch (err) {
+    throw new Error(
+      `Failed to initialize FFprobe containment hook: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!ffprobeContainmentInstalled) {
+    throw new Error('Failed to install FFprobe containment hook on fluent-ffmpeg prototype');
   }
 
   const assertNotAborted = (signal?: AbortSignal) => {
@@ -210,7 +216,7 @@ export async function createImmichRuntimeExecutor(
     };
 
     if (typeof mediaRepo.configureFfmpegCall !== 'function') {
-      return mediaRepo.transcode(inputPath, output, normalized);
+      throw new Error('Immich MediaRepository.configureFfmpegCall is unavailable; refusing unrestricted transcode');
     }
 
     if (!normalized.twoPass) {
@@ -258,7 +264,7 @@ export async function createImmichRuntimeExecutor(
   ): Promise<unknown | null> => {
     assertNotAborted(signal);
     if (typeof mediaRepo.cfrOutputFrames !== 'function') {
-      return mediaRepo.probePackets(inputPath, streamIndex);
+      throw new Error('Immich MediaRepository.cfrOutputFrames is unavailable; refusing unrestricted probePackets');
     }
 
     const scanned = await runBoundedProbePackets(
@@ -315,7 +321,7 @@ export async function createImmichRuntimeExecutor(
         },
       };
       if (typeof mediaRepo.configureFfmpegCall !== 'function') {
-        return mediaRepo.getVideoFrame(inputPath, normalized as unknown as Record<string, unknown>);
+        throw new Error('Immich MediaRepository.configureFfmpegCall is unavailable; refusing unrestricted getVideoFrame');
       }
       return collectBoundedFfmpegOutput(
         probeContextStore,

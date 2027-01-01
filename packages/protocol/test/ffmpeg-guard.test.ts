@@ -122,5 +122,12 @@ describe('validateFfmpegOptions', () => {
     expect(() => validateFfmpegOptions(['-safe', '0'], [])).toThrow();
     expect(() => validateFfmpegOptions(['-hwaccel_device', '/etc/shadow'], [])).toThrow(/Disallowed device/i);
     expect(() => validateFfmpegOptions([], ['-metadata', 'title=http://169.254.169.254/latest'])).toThrow(/URI\/protocol/i);
+
+    // Reject multi-file / playlist output muxers
+    expect(() => validateFfmpegOptions([], ['-f', 'hls'])).toThrow(/Disallowed output format/i);
+    expect(() => validateFfmpegOptions([], ['-f dash'])).toThrow(/Disallowed output format/i);
+    expect(() => validateFfmpegOptions([], ['-f', 'segment'])).toThrow(/Disallowed output format/i);
+    expect(() => validateFfmpegOptions([], ['-f', 'tee'])).toThrow(/Disallowed output format/i);
+    expect(() => validateFfmpegOptions([], ['-f', 'image2'])).toThrow(/Disallowed output format/i);
   });
 });

@@ -390,6 +390,18 @@ describe('renderer HTTP server', () => {
     await fs.mkdir(path.join(distDir, 'repositories'), { recursive: true });
     await fs.mkdir(path.join(distDir, 'cores'), { recursive: true });
     await fs.writeFile(path.join(tmp, 'server/package.json'), JSON.stringify({ version: '4.0.1' }));
+    const fakeFfmpegDir = path.join(tmp, 'server/node_modules/fluent-ffmpeg');
+    await fs.mkdir(fakeFfmpegDir, { recursive: true });
+    await fs.writeFile(
+      path.join(fakeFfmpegDir, 'package.json'),
+      JSON.stringify({ name: 'fluent-ffmpeg', main: 'index.js' }),
+    );
+    await fs.writeFile(
+      path.join(fakeFfmpegDir, 'index.js'),
+      `function FfmpegCommand(input) { this._currentInput = { source: input, isStream: false }; }
+       FfmpegCommand.prototype.ffprobe = function(cb) { cb(new Error('unpatched')); };
+       module.exports = FfmpegCommand;`,
+    );
 
     await fs.writeFile(
       path.join(distDir, 'repositories/media.repository.js'),
@@ -399,6 +411,7 @@ describe('renderer HTTP server', () => {
         async getVideoFrame(i, opts) { return Buffer.from('f'); }
         async probe(i, opts) { return { i, opts }; }
         async probePackets(i, streamIndex) { return { i, streamIndex }; }
+        cfrOutputFrames(pkts) { return pkts.length; }
         async decodeImage(i, opts) { return { close() {} }; }
         async generateThumbnail(b, opts, out) {}
         async generateThumbhash(b, opts) { return Buffer.from('h'); }
@@ -433,12 +446,30 @@ describe('renderer HTTP server', () => {
     const exec = await createImmichRuntimeExecutor(distDir, logger);
     expect(exec.immichVersion).toBe('4.0.1');
     expect(await exec.getVideoInterfaces()).toEqual({ dri: ['renderD128'], mali: true });
-    expect(await exec.probePackets('/v.mp4', { streamIndex: 2 })).toEqual({ i: '/v.mp4', streamIndex: 2 });
+    // Fail closed when configureFfmpegCall is absent instead of falling back to unrestricted transcode
+    await expect(
+      exec.transcode('/v.mp4', '/out.mp4', { inputOptions: [], outputOptions: [], twoPass: false, progress: { frameCount: 0, percentInterval: 10 } }),
+    ).rejects.toThrow(/refusing unrestricted transcode/i);
     expect(await exec.getEmbeddedImages('/a.jpg', { tags: ['PreviewImage'] })).toEqual(['PreviewImage']);
     expect(await exec.writeExif({ k: 1 }, '/out.jpg')).toBe(true);
     expect(await exec.copyTagGroup('All', '/s', '/t')).toBe(true);
     expect((await exec.extractBinaryTag('/a.jpg', 'MP')).toString()).toBe('/a.jpg:MP');
     await exec.teardown();
+
+    // Fail closed at startup when fluent-ffmpeg containment hook cannot be installed
+    const brokenDistDir = path.join(tmp, 'broken-server/dist');
+    await fs.mkdir(path.join(brokenDistDir, 'repositories'), { recursive: true });
+    await fs.mkdir(path.join(brokenDistDir, 'cores'), { recursive: true });
+    await fs.writeFile(path.join(tmp, 'broken-server/package.json'), JSON.stringify({ version: '4.0.1' }));
+    await fs.copyFile(
+      path.join(distDir, 'repositories/media.repository.js'),
+      path.join(brokenDistDir, 'repositories/media.repository.js'),
+    );
+    await fs.copyFile(
+      path.join(distDir, 'repositories/metadata.repository.js'),
+      path.join(brokenDistDir, 'repositories/metadata.repository.js'),
+    );
+    await expect(createImmichRuntimeExecutor(brokenDistDir, logger)).rejects.toThrow(/FFprobe containment/i);
   });
 
   it('validates FFmpeg options, enforces multipart aggregate limits, decodes wire EXIF dates/headers, and buckets unmatched metrics', async () => {
@@ -676,8 +707,17 @@ describe('renderer HTTP server', () => {
         options: { inputOptions: [], outputOptions: [] },
       }),
     });
+    const waitForVideoIdle = async () => {
+      for (let i = 0; i < 40; i++) {
+        const h = (await (await fetch(`${base}/health`)).json()) as { slots: { video: { active: number } } };
+        if (h.slots.video.active === 0) return;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+    };
+
     expect(recoveryRes.status).toBe(200);
     await recoveryRes.arrayBuffer();
+    await waitForVideoIdle();
 
     // 6c. Shared-mount read pinning resists post-validation symlink swap outside allowedRoots
     const swapTarget = path.join(readRoot, 'swap-race.mp4');
@@ -703,12 +743,48 @@ describe('renderer HTTP server', () => {
     expect(pinnedReadRes.status).toBe(200);
     await pinnedReadRes.arrayBuffer();
     expect(observedInputContent).toBe('ORIGINAL-SAFE-MEDIA');
-    // Wait briefly for post-response temp cleanup & semaphore release under maxQueuedJobs: 0
-    await new Promise((r) => setTimeout(r, 10));
+    await waitForVideoIdle();
 
-    // 6d. /v1/video/frame rejects multi-frame options (combined and split) and injects -frames:v 1
-    //     even when audio frame limits (-frames:a 1) are present.
-    for (const badOpts of [['-vframes 5'], ['-vframes', '5'], ['-frames:v', '2'], ['-frames:a', '2']]) {
+    // 6d. /v1/video/transcode rejects disallowed playlist extensions and cleans up per-job scratch artifacts
+    const badExtRes = await fetch(`${base}/v1/video/transcode`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'video.mp4'),
+        outputExt: '.m3u8',
+        options: { inputOptions: [], outputOptions: [] },
+      }),
+    });
+    expect(badExtRes.status).toBe(400);
+    await badExtRes.text();
+
+    (executor.transcode as ReturnType<typeof vi.fn>).mockImplementationOnce(async (_inPath: string, outPath: string) => {
+      await fs.writeFile(outPath, Buffer.from('encoded-main'));
+      await fs.writeFile(path.join(path.dirname(outPath), 'side-segment-001.ts'), Buffer.from('side-artifact'));
+    });
+    const isolatedJobRes = await fetch(`${base}/v1/video/transcode`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        remotePath: path.join(readRoot, 'video.mp4'),
+        options: { inputOptions: [], outputOptions: [] },
+      }),
+    });
+    expect(isolatedJobRes.status).toBe(200);
+    await isolatedJobRes.arrayBuffer();
+    await waitForVideoIdle();
+    expect(await fs.readdir(scratchDir)).toEqual([]);
+
+    // 6d2. /v1/video/frame rejects multi-frame or non-image2pipe options and injects -frames:v 1
+    //      even when audio frame limits (-frames:a 1) are present.
+    for (const badOpts of [
+      ['-vframes 5'],
+      ['-vframes', '5'],
+      ['-frames:v', '2'],
+      ['-frames:a', '2'],
+      ['-f', 'mp4'],
+      ['-f hls'],
+    ]) {
       const multiFrameRes = await fetch(`${base}/v1/video/frame`, {
         method: 'POST',
         headers: { ...authHeaders, 'Content-Type': 'application/json' },

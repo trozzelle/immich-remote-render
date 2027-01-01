@@ -33,11 +33,33 @@ function assertSafeFfmpegOptions(inputOptions: string[], outputOptions: string[]
   }
 }
 
+const ALLOWED_TRANSCODE_OUTPUT_EXTS = new Set([
+  '.mp4',
+  '.webm',
+  '.mkv',
+  '.mov',
+  '.m4v',
+  '.ts',
+  '.ogg',
+  '.avi',
+  '.flv',
+]);
+
+function resolveSafeTranscodeOutputExt(rawExt: string | undefined): string {
+  if (!rawExt) return '.mp4';
+  const normalized = rawExt.trim().toLowerCase();
+  if (!ALLOWED_TRANSCODE_OUTPUT_EXTS.has(normalized)) {
+    throw new HttpRouteError(400, 'BAD_REQUEST', `Disallowed transcode output extension: ${rawExt}`);
+  }
+  return normalized;
+}
+
 const VIDEO_FRAME_COUNT_FLAG_RE = /^(?:-vframes|-frames(?::v(?::\d+)?)?)$/;
 const ANY_FRAME_COUNT_FLAG_RE = /^(?:-vframes|-frames(?::[^\s]+)?)$/;
 
 function enforceSingleFrameOptions(outputOptions: string[]): string[] {
   let hasVideoSingleFrame = false;
+  let hasImage2PipeFormat = false;
   for (let i = 0; i < outputOptions.length; i++) {
     const raw = outputOptions[i]!.trim();
     if (!raw) continue;
@@ -45,7 +67,12 @@ function enforceSingleFrameOptions(outputOptions: string[]): string[] {
     if (spaceIdx > 0) {
       const flag = raw.slice(0, spaceIdx);
       const val = raw.slice(spaceIdx + 1).trim();
-      if (ANY_FRAME_COUNT_FLAG_RE.test(flag)) {
+      if (flag === '-f') {
+        if (val.toLowerCase() !== 'image2pipe') {
+          throw new HttpRouteError(400, 'BAD_REQUEST', `Video frame extraction requires -f image2pipe (got -f ${val})`);
+        }
+        hasImage2PipeFormat = true;
+      } else if (ANY_FRAME_COUNT_FLAG_RE.test(flag)) {
         if (val !== '1') {
           throw new HttpRouteError(400, 'BAD_REQUEST', `Video frame extraction requires single-frame count (got ${flag} ${val})`);
         }
@@ -53,6 +80,17 @@ function enforceSingleFrameOptions(outputOptions: string[]): string[] {
           hasVideoSingleFrame = true;
         }
       }
+    } else if (raw === '-f') {
+      const nextVal = outputOptions[i + 1]?.trim();
+      if (nextVal?.toLowerCase() !== 'image2pipe') {
+        throw new HttpRouteError(
+          400,
+          'BAD_REQUEST',
+          `Video frame extraction requires -f image2pipe (got -f ${nextVal ?? ''})`,
+        );
+      }
+      hasImage2PipeFormat = true;
+      i += 1;
     } else if (ANY_FRAME_COUNT_FLAG_RE.test(raw)) {
       const nextVal = outputOptions[i + 1]?.trim();
       if (nextVal !== '1') {
@@ -64,7 +102,14 @@ function enforceSingleFrameOptions(outputOptions: string[]): string[] {
       i += 1;
     }
   }
-  return hasVideoSingleFrame ? [...outputOptions] : [...outputOptions, '-frames:v 1'];
+  const result = [...outputOptions];
+  if (!hasImage2PipeFormat) {
+    result.push('-f image2pipe');
+  }
+  if (!hasVideoSingleFrame) {
+    result.push('-frames:v 1');
+  }
+  return result;
 }
 
 export async function handleVideoTranscode(req: IncomingMessage, res: ServerResponse, ctx: RouteContext): Promise<void> {
@@ -79,9 +124,10 @@ export async function handleVideoTranscode(req: IncomingMessage, res: ServerResp
         const input = await resolveSingleInput(req, ctx, TranscodeOptionsSchema, { signal });
         cleanupInput = input.cleanup;
 
+        const outExt = resolveSafeTranscodeOutputExt(input.outputExt);
         assertSafeFfmpegOptions(input.options.inputOptions, input.options.outputOptions);
 
-        const outHandle = ctx.tempFiles.reserveTempFile(input.outputExt ?? '.mp4', '.out');
+        const outHandle = await ctx.tempFiles.reserveJobOutputFile(outExt, '.out');
         cleanupOutput = outHandle.cleanup;
 
         await runMediaOp(signal, () => ctx.executor.transcode(input.inputPath, outHandle.path, input.options, signal));

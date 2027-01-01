@@ -481,13 +481,18 @@ export function installCancellableFluentFfprobe(
 
   ffmpegMod.prototype.ffprobe = function (...args: unknown[]) {
     const probeCtx = probeContextStore.getStore();
+    const cb = args[args.length - 1] as ((err: Error | null, data?: unknown) => void) | undefined;
     if (!probeCtx) {
-      return origProtoFfprobe.apply(this, args);
+      const err = new Error('ffprobe invoked outside contained request context');
+      if (typeof cb === 'function') {
+        cb(err);
+        return;
+      }
+      throw err;
     }
 
-    const cb = args[args.length - 1] as ((err: Error | null, data?: unknown) => void) | undefined;
     if (typeof cb !== 'function') {
-      return origProtoFfprobe.apply(this, args);
+      throw new Error('ffprobe requires a callback under containment');
     }
 
     let index: number | null = null;
@@ -505,7 +510,8 @@ export function installCancellableFluentFfprobe(
 
     const input = index === null ? this._currentInput : this._inputs?.[index];
     if (!input || input.isStream || typeof input.source !== 'string') {
-      return origProtoFfprobe.apply(this, args);
+      cb(new Error('Unsupported ffprobe input type under containment'));
+      return;
     }
 
     let settled = false;

@@ -2,6 +2,22 @@ export interface FfmpegValidationResult {
   ok: true;
 }
 
+const ALLOWED_OUTPUT_MUXERS = new Set([
+  'mp4',
+  'matroska',
+  'webm',
+  'mov',
+  'm4v',
+  'ogg',
+  'mpegts',
+  'avi',
+  'flv',
+  'image2pipe',
+  'mjpeg',
+  'rawvideo',
+  'null',
+]);
+
 const FORBIDDEN_FLAGS = new Set([
   '-i',
   '-y',
@@ -422,6 +438,13 @@ function validateOptionList(rawOptions: string[], allowed: Set<string>, label: s
 
     if (ENCODER_PARAMS_FLAGS.has(token) || ENCODER_PARAMS_FLAGS.has(baseFlag)) {
       validateEncoderParams(token, value);
+      continue;
+    }
+
+    if (token === '-f') {
+      if (!ALLOWED_OUTPUT_MUXERS.has(value.toLowerCase())) {
+        throw new Error(`Disallowed output format in FFmpeg option -f: ${value}`);
+      }
       continue;
     }
 

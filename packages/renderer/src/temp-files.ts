@@ -52,10 +52,11 @@ export class TempFileManager {
       entries
         .filter(
           (entry) =>
-            (entry.isFile() || entry.isSymbolicLink()) &&
-            (entry.name.endsWith('.irr.tmp') || entry.name.startsWith('irr-')),
+            ((entry.isFile() || entry.isSymbolicLink()) &&
+              (entry.name.endsWith('.irr.tmp') || entry.name.startsWith('irr-'))) ||
+            (entry.isDirectory() && entry.name.startsWith('irr-job-')),
         )
-        .map((entry) => fs.rm(path.join(this.tmpDir, entry.name), { force: true })),
+        .map((entry) => fs.rm(path.join(this.tmpDir, entry.name), { recursive: true, force: true })),
     );
   }
 
@@ -71,6 +72,24 @@ export class TempFileManager {
       bytes: 0,
       cleanup: async () => {
         await fs.rm(filePath, { force: true });
+      },
+    };
+  }
+
+  /**
+   * Reserves an output path inside a dedicated per-job scratch directory so any
+   * auxiliary files produced alongside the output are isolated and recursively removed.
+   */
+  async reserveJobOutputFile(filenameOrExt?: string, suffix = ''): Promise<TempFileHandle> {
+    const ext = sanitizeExtension(filenameOrExt);
+    const jobDir = path.join(this.tmpDir, `irr-job-${crypto.randomUUID()}`);
+    await fs.mkdir(jobDir, { recursive: true, mode: 0o700 });
+    const filePath = path.join(jobDir, `output${suffix}${ext}`);
+    return {
+      path: filePath,
+      bytes: 0,
+      cleanup: async () => {
+        await fs.rm(jobDir, { recursive: true, force: true });
       },
     };
   }

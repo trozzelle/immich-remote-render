@@ -107,7 +107,7 @@ export async function handleImageSessionThumbnail(
         const bitmap = lease.bitmap;
 
         const formatExt = typeof body.options.format === 'string' ? `.${body.options.format}` : '.webp';
-        const outHandle = ctx.tempFiles.reserveTempFile(body.outputExt ?? formatExt, '.out');
+        const outHandle = await ctx.tempFiles.reserveJobOutputFile(body.outputExt ?? formatExt, '.out');
         cleanupOutput = outHandle.cleanup;
 
         await runMediaOp(signal, () => ctx.executor.generateThumbnail(bitmap, body.options, outHandle.path, signal));
